@@ -5,6 +5,10 @@
 
   The value is a field with a reveal toggle: these are pasted from a password manager and rarely
   typed, so being able to look at one is how a bad paste is told from a rejected token.
+
+  Neither field saves its own view state. Every row shares the same ids, so the platform restored
+  one row's text into all of them after a rotation; the screen restores the names itself, row by
+  row, and never restores a value.
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -25,7 +29,8 @@
             android:layout_height="wrap_content"
             android:importantForAutofill="no"
             android:inputType="textNoSuggestions"
-            android:maxLines="1" />
+            android:maxLines="1"
+            android:saveEnabled="false" />
 
     </com.google.android.material.textfield.TextInputLayout>
 

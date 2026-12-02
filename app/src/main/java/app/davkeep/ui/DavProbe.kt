@@ -1,17 +1,22 @@
 package app.davkeep.ui
 
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.CancellationException
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import app.davkeep.core.DavAccount
+import app.davkeep.core.DavHttpClient
 import app.davkeep.core.DavHttpClientFactory
 import app.davkeep.core.ErrorClass
 import app.davkeep.core.ResponseEvidence
 import app.davkeep.core.SyncError
 import app.davkeep.core.SyncErrorClassifier
 import app.davkeep.error.certificateUnavailable
+import app.davkeep.error.isProxyLoginLocation
 import app.davkeep.net.ClientCertificateUnavailableException
 import app.davkeep.net.HttpEvidence
 
@@ -71,6 +76,9 @@ internal object DavProbe {
      * whose `Location` is the evidence, so following it would receive the login page instead.
      *
      * Blocking. Callers run this off the main thread.
+     *
+     * @throws CancellationException when the thread is interrupted while the request is out, with
+     *   the interrupt flag set again: a cancelled sync or a closed screen is not a transport failure.
      */
     fun propfind(
         factory: DavHttpClientFactory,
@@ -89,9 +97,14 @@ internal object DavProbe {
                 val evidence = HttpEvidence.ofWholeBody(response, client)
                 ProbeOutcome(variant, classifier.classify(evidence), evidence)
             }
+        } catch (e: SocketTimeoutException) {
+            transportOutcome(variant, classifier, client, e)
+        } catch (e: InterruptedIOException) {
+            throw cancelled(e)
+        } catch (e: InterruptedException) {
+            throw cancelled(e)
         } catch (e: IOException) {
-            val evidence = HttpEvidence.transportFailure(METHOD, client.certificateOffered, e)
-            ProbeOutcome(variant, classifier.classify(evidence), evidence)
+            transportOutcome(variant, classifier, client, e)
         }
     }
 
@@ -104,11 +117,14 @@ internal object DavProbe {
      *
      * - one into the proxy's login page, which [classifier] reports as the credential rejection it
      *   is, and which would otherwise fetch a login form and call it a response;
-     * - one that leaves the Account's own origin, because an Account's Headers and Basic credentials
-     *   are attached to every request this client sends and a `Location` names the host that would
-     *   receive them. Only the client certificate is already confined to the origin.
+     * - one that leaves the Account's own origin. The client's origin guard refuses a request to
+     *   another origin before it is sent, so the Account's Headers, Basic credentials and client
+     *   certificate never reach that host either way; following the hop would only turn a readable
+     *   redirect into a refused request.
      *
      * Blocking. Callers run this off the main thread.
+     *
+     * @throws CancellationException when the thread is interrupted while a request is out.
      */
     fun propfindFollowingRedirects(
         factory: DavHttpClientFactory,
@@ -124,14 +140,34 @@ internal object DavProbe {
         } catch (e: ClientCertificateUnavailableException) {
             return DavAttempt(url, emptyList(), certificateOutcome(variant, e))
         }
+        return propfindFollowingRedirects(client, classifier, url, depth, body, variant)
+    }
+
+    /**
+     * The same, over a client the caller already built: a discovery walk makes up to seven of these
+     * requests, and one client for all of them is one TLS setup and one KeyChain lookup.
+     */
+    fun propfindFollowingRedirects(
+        client: DavHttpClient,
+        classifier: SyncErrorClassifier,
+        url: String,
+        depth: Int,
+        body: String,
+        variant: String,
+    ): DavAttempt {
         val hops = ArrayList<RedirectHop>(MAX_REDIRECTS)
         var target = url
         while (true) {
             val response = try {
                 client.okHttp.newCall(request(target, depth, body)).execute()
+            } catch (e: SocketTimeoutException) {
+                return DavAttempt(target, hops, transportOutcome(variant, classifier, client, e))
+            } catch (e: InterruptedIOException) {
+                throw cancelled(e)
+            } catch (e: InterruptedException) {
+                throw cancelled(e)
             } catch (e: IOException) {
-                val evidence = HttpEvidence.transportFailure(METHOD, client.certificateOffered, e)
-                return DavAttempt(target, hops, ProbeOutcome(variant, classifier.classify(evidence), evidence))
+                return DavAttempt(target, hops, transportOutcome(variant, classifier, client, e))
             }
             response.use { answered ->
                 val evidence = HttpEvidence.ofWholeBody(answered, client)
@@ -156,6 +192,25 @@ internal object DavProbe {
         .header("Depth", depth.toString())
         .build()
 
+    private fun transportOutcome(
+        variant: String,
+        classifier: SyncErrorClassifier,
+        client: DavHttpClient,
+        cause: IOException,
+    ): ProbeOutcome {
+        val evidence = HttpEvidence.transportFailure(METHOD, client.certificateOffered, cause)
+        return ProbeOutcome(variant, classifier.classify(evidence), evidence)
+    }
+
+    /**
+     * The interrupt is what cancelled the request, and catching the exception cleared it; it is set
+     * again so the caller's own check sees the cancellation too.
+     */
+    private fun cancelled(cause: Throwable): CancellationException {
+        Thread.currentThread().interrupt()
+        return CancellationException("sync cancelled").apply { initCause(cause) }
+    }
+
     /** Nothing was ever offered, so the evidence is the absence of an exchange. */
     private fun certificateOutcome(variant: String, cause: Throwable): ProbeOutcome {
         val evidence = HttpEvidence.transportFailure(METHOD, certificateOffered = false, cause = cause)
@@ -170,9 +225,9 @@ internal object DavProbe {
  * - a response that is not a redirect is an answer, not a hop;
  * - a redirect into the proxy's login page is the credential rejection the classifier named, and
  *   following it would swap that reading for a login form;
- * - a redirect that leaves the Account's own origin is not followed, because the Headers and the
- *   Basic credentials of an Account travel on every request the client sends and a `Location` names
- *   the host that would receive them. Only the client certificate is already confined to the origin;
+ * - a redirect that leaves the Account's own origin is not followed. The client's origin guard would
+ *   refuse that request before sending it, so no Credentials could leak; what following it would
+ *   lose is the redirect itself, which is the readable answer;
  * - and one probe is carried by at most [MAX_REDIRECTS] hops, after which the redirect itself is the
  *   answer rather than a walk that never ends.
  */
@@ -184,13 +239,13 @@ internal fun nextHop(
     hopsTaken: Int,
 ): String? {
     if (status !in 300..399 || location == null) return null
-    if (errorClass == ErrorClass.PROXY_REJECTED_CREDENTIALS) return null
+    if (errorClass == ErrorClass.PROXY_REJECTED_CREDENTIALS || isProxyLoginLocation(location)) return null
     if (hopsTaken >= MAX_REDIRECTS) return null
     val next = resolveUrl(current, location) ?: return null
     return next.takeIf { sameOrigin(current, it) }
 }
 
-private fun sameOrigin(from: String, to: String): Boolean {
+internal fun sameOrigin(from: String, to: String): Boolean {
     val first = from.toHttpUrlOrNull() ?: return false
     val second = to.toHttpUrlOrNull() ?: return false
     return first.scheme == second.scheme && first.host == second.host && first.port == second.port

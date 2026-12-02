@@ -19,6 +19,7 @@ import net.fortuna.ical4j.model.component.VTimeZone
 import net.fortuna.ical4j.model.parameter.TzId
 import net.fortuna.ical4j.model.parameter.Value
 import net.fortuna.ical4j.model.property.Action
+import net.fortuna.ical4j.model.property.Attendee
 import net.fortuna.ical4j.model.property.Created
 import net.fortuna.ical4j.model.property.Description
 import net.fortuna.ical4j.model.property.DtEnd
@@ -65,40 +66,21 @@ import java.time.temporal.Temporal
  */
 
 /** `PRODID` of every resource this app writes: it names the last writer, so it is always replaced. */
-private const val APP_PRODID = "-//satr.xyz//dav-provider-android//EN"
+private const val APP_PRODID = "-//DAVKeep//DAVKeep//EN"
 
 /** `Events.SYNC_DATA3` when the server's text was withheld: nothing to patch, so no upload. */
 internal const val SOURCE_OVERSIZE = "oversize"
 
 /**
- * Per-resource cap on the stored text.
+ * Per-resource cap on the stored text, in characters.
  *
  * Not SQLite's limit: an `applyBatch` rides one Binder transaction of 1 MiB and a `CursorWindow` is
- * 2 MiB, so half a megabyte per resource keeps a batch of several of them inside both. Above the cap
- * the text is dropped, the resource is held from upload, and its rows are written as before.
+ * 2 MiB, and both carry a string as UTF-16 — two bytes a character, whatever the text's UTF-8 length
+ * is. Counted in characters, a text at the cap costs a quarter of a megabyte in the parcel, which
+ * keeps a batch of several of them inside both. Above the cap the text is dropped, the resource is
+ * held from upload, and its rows are written as before.
  */
-internal const val SOURCE_CAP_BYTES = 512 * 1024
-
-/** UTF-8 length without materialising the array: the cap above is bytes, the column is characters. */
-internal fun utf8Length(text: String): Int {
-    var bytes = 0
-    var index = 0
-    while (index < text.length) {
-        val code = text[index].code
-        bytes += when {
-            code < 0x80 -> 1
-            code < 0x800 -> 2
-            code in 0xD800..0xDBFF && index + 1 < text.length && text[index + 1].code in 0xDC00..0xDFFF -> {
-                index++
-                4
-            }
-
-            else -> 3
-        }
-        index++
-    }
-    return bytes
-}
+internal const val SOURCE_CAP_CHARS = 128 * 1024
 
 /** One `Reminders` row: what the serialiser matches an alarm the source carries against. */
 internal data class ReminderRow(val minutes: Int, val method: AlarmMethod)
@@ -152,6 +134,33 @@ internal data class ResourceRows(
     val overrides: List<EventRow>,
 )
 
+/**
+ * Why the rows of a resource cannot be sent. One value per `HeldReason` of the sync contract, which
+ * `CalendarMapper` maps them onto one to one; kept here so the rules stay free of Android types.
+ */
+internal enum class HoldReason {
+    /** `SYNC_DATA3 == "oversize"`: the server's text was too large to keep, so there is no base. */
+    OVERSIZE,
+
+    /** A named resource whose server text has not been stored yet. */
+    NO_STORED_COPY,
+
+    /** The stored text does not parse as iCalendar. */
+    UNREADABLE_COPY,
+
+    /** The stored text holds more than the one event the href addresses. */
+    SHARED_FILE,
+
+    /** The stored text holds no event at all. */
+    NO_ITEM,
+
+    /** The stored event has no start time this app can place. */
+    NO_START,
+
+    /** An event the phone created, with no start time to write. */
+    NEW_WITHOUT_START,
+}
+
 internal sealed interface Serialized {
     /**
      * [text] is the resource to `PUT`; [notes] name what it does not carry, for the run's log.
@@ -163,8 +172,15 @@ internal sealed interface Serialized {
      */
     data class Written(val text: String, val notes: List<String>, val unchanged: Boolean = false) : Serialized
 
-    /** The rows do not represent the resource: nothing may be sent, and the user is told why. */
-    data class Held(val reason: String) : Serialized
+    /** The rows do not represent the resource: nothing may be sent, and the run says why. */
+    data class Held(val reason: HoldReason) : Serialized
+
+    /**
+     * The edit is to a meeting, and reaches more than its reminders. The phone cannot tell whether
+     * its user organised the meeting, and a change sent on an attendee's behalf rewrites an
+     * invitation for everyone, so the edit is undone instead of sent.
+     */
+    data object Refused : Serialized
 }
 
 /**
@@ -267,10 +283,10 @@ internal fun clampedReminderMinutes(offset: Long): Int = offset.coerceIn(0L, Int
  * column means would rewrite properties the user never touched.
  */
 internal fun serializeResource(rows: ResourceRows, now: Long, deviceZone: ZoneId): Serialized {
-    if (rows.oversize) return Serialized.Held("the stored copy of this event was too large to keep")
+    if (rows.oversize) return Serialized.Held(HoldReason.OVERSIZE)
     val source = rows.source
         ?: return if (rows.key != null) {
-            Serialized.Held("this event has no stored copy of the server's text yet")
+            Serialized.Held(HoldReason.NO_STORED_COPY)
         } else {
             synthesize(rows, now, deviceZone)
         }
@@ -278,16 +294,18 @@ internal fun serializeResource(rows: ResourceRows, now: Long, deviceZone: ZoneId
     val calendar = try {
         parseCalendar(source)
     } catch (e: Exception) {
-        return Serialized.Held("the stored copy of this event is not readable as iCalendar")
+        return Serialized.Held(HoldReason.UNREADABLE_COPY)
     }
     val components = resourceComponents(calendar)
     if (components.droppedUids.isNotEmpty() || components.droppedComponents > 0) {
-        return Serialized.Held("the stored copy holds more than the one event this item addresses")
+        return Serialized.Held(HoldReason.SHARED_FILE)
     }
-    val masterComponent = components.master ?: return Serialized.Held("the stored copy holds no event")
-    if ((listOf(masterComponent) + components.overrides).any { it.getProperty<Property>(Property.ORGANIZER).isPresent }) {
-        return Serialized.Held("this event is a meeting; invitations can only be edited where they were created")
-    }
+    val masterComponent = components.master ?: return Serialized.Held(HoldReason.NO_ITEM)
+    // Decided after the patch, not before it: a meeting the rows did not touch is unchanged, a
+    // meeting whose only edit is a reminder is sent — an alarm is the user's own and invites nobody —
+    // and every other edit to one is refused. Read the way the read path reads it, once for the whole
+    // resource: an organiser with an empty value is none, on both sides.
+    val meeting = (listOf(masterComponent) + components.overrides).any { it.organizerAddress() != null }
 
     // The master row continues the component the read path chose as master, and an override row the
     // component whose RECURRENCE-ID names the same occurrence — the identity rowPlan already uses.
@@ -295,7 +313,7 @@ internal fun serializeResource(rows: ResourceRows, now: Long, deviceZone: ZoneId
         if (it.recurrenceId == null) it else it.copy(shape = EventShape.SINGLE)
     }
     val masterTimes = timesOf(masterEvent, components.zones, deviceZone, now).times
-        ?: return Serialized.Held("the stored event has no usable start time")
+        ?: return Serialized.Held(HoldReason.NO_START)
     val masterBase = eventValuesOf(masterEvent, masterTimes)
     val masterForm = masterEvent.start?.let { formOf(it) }
     val masterZoneId = masterEvent.start?.tzid
@@ -309,10 +327,10 @@ internal fun serializeResource(rows: ResourceRows, now: Long, deviceZone: ZoneId
     val claimed = HashSet<VEvent>()
     val cancelled = ArrayList<IcalDate>()
     val live = ArrayList<Pair<EventRow, OverridePart?>>()
-    // Whether anything of the source was rewritten. A provider flags a row dirty for writes that
-    // reach no property of the resource — an event's access level, a contact's star — and a body
-    // that changed nothing is one the server already holds.
-    var touched = false
+    // How much of the source was rewritten. A provider flags a row dirty for writes that reach no
+    // property of the resource — an event's access level, a contact's star — and a body that changed
+    // nothing is one the server already holds.
+    var touched = Touch.NONE
     for (row in rows.overrides) {
         val part = parts.firstOrNull { it.component !in claimed && it.matches(row) }
         if (part != null) claimed += part.component
@@ -324,7 +342,7 @@ internal fun serializeResource(rows: ResourceRows, now: Long, deviceZone: ZoneId
             }
             if (part != null) {
                 calendar.dropComponent(part.component)
-                touched = true
+                touched = Touch.PROPERTIES
             }
             continue
         }
@@ -337,11 +355,11 @@ internal fun serializeResource(rows: ResourceRows, now: Long, deviceZone: ZoneId
         // without a `_SYNC_ID`. Locally the master's own occurrence is back — an exception row is
         // what removed it from the expansion — so the component goes and no EXDATE is added for it.
         calendar.dropComponent(part.component)
-        touched = true
-        notes += "one changed instance the phone no longer holds was removed"
+        touched = Touch.PROPERTIES
+        notes += "DAVKeep removed one changed instance that this phone no longer holds."
     }
 
-    touched = patchComponent(
+    touched = maxOf(touched, patchComponent(
         component = masterComponent,
         row = rows.master,
         base = masterBase,
@@ -353,22 +371,22 @@ internal fun serializeResource(rows: ResourceRows, now: Long, deviceZone: ZoneId
         deviceZone = deviceZone,
         now = now,
         notes = notes,
-    ) || touched
+    ))
     if (masterEvent.unrepresentableDates > 0 && masterBase.exdate != rows.master.values.exdate) {
-        notes += "the recurrence's period dates were not kept"
+        notes += "DAVKeep did not keep the period dates of the recurrence."
     }
 
     for ((row, part) in live) {
         if (row.values.dtStart == null) {
-            notes += "one changed instance has no start time and was left out"
+            notes += "DAVKeep left out one changed instance because it has no start time."
             continue
         }
         if (part == null) {
             calendar.addComponent(newOverride(masterComponent, row, masterForm, masterZoneId, components.zones, deviceZone, now))
-            touched = true
+            touched = Touch.PROPERTIES
             continue
         }
-        touched = patchComponent(
+        touched = maxOf(touched, patchComponent(
             component = part.component,
             row = row,
             base = eventValuesOf(part.event, part.times),
@@ -380,12 +398,28 @@ internal fun serializeResource(rows: ResourceRows, now: Long, deviceZone: ZoneId
             deviceZone = deviceZone,
             now = now,
             notes = notes,
-        ) || touched
+        ))
     }
+
+    if (meeting && touched == Touch.PROPERTIES) return Serialized.Refused
 
     calendar.replaceProperty(ProdId(APP_PRODID))
     appendMissingZones(calendar)
-    return Serialized.Written(render(calendar), notes, unchanged = !touched)
+    return Serialized.Written(render(calendar), notes, unchanged = touched == Touch.NONE)
+}
+
+/**
+ * How far a patch reached into the source, in order, so that [maxOf] combines two: an edit that
+ * reached the properties reached at least as far as one that reached only the alarms.
+ */
+private enum class Touch {
+    NONE,
+
+    /** Only `VALARM` components were rewritten: a reminder, which is the user's own. */
+    ALARMS,
+
+    /** A property of the event itself, or a component added or removed. */
+    PROPERTIES,
 }
 
 /** One override component, parsed, with the occurrence it replaces. */
@@ -429,8 +463,8 @@ private fun formOf(date: IcalDate): TimeForm = when {
 }
 
 /**
- * Rewrites one component from its row, property by property, and nothing else, and says whether it
- * rewrote anything at all.
+ * Rewrites one component from its row, property by property, and nothing else, and says how far the
+ * rewrite reached: nothing, the alarms alone, or the event's own properties.
  *
  * Every property the row has no column for is left exactly as the source wrote it: that is what
  * keeps the read path's loss list from becoming the upload's.
@@ -447,7 +481,7 @@ private fun patchComponent(
     deviceZone: ZoneId,
     now: Long,
     notes: MutableList<String>,
-): Boolean {
+): Touch {
     val values = row.values
     var sequenceChanged = false
     var touched = false
@@ -464,7 +498,7 @@ private fun patchComponent(
         for (line in columnLines(values.rrule)) {
             val rule = runCatching { RRule<LocalDateTime>(ParameterList(), line) }.getOrNull()
             if (rule == null) {
-                notes += "a recurrence rule could not be written and was left out"
+                notes += "DAVKeep could not write a recurrence rule and left it out."
             } else {
                 component.addProperties(listOf(rule))
             }
@@ -487,7 +521,10 @@ private fun patchComponent(
         rewriteText(component, Property.LOCATION, values.location) { Location(it) }
         touched = true
     }
-    if (values.status != base.status) {
+    // A missing STATUS reads as CONFIRMED on both sides: the read path writes CONFIRMED onto an
+    // updated row whose source has none, because the provider cannot be told "no status" on an
+    // update, and that must not read back as an edit that adds the property.
+    if ((values.status ?: EventStatus.CONFIRMED) != (base.status ?: EventStatus.CONFIRMED)) {
         val status = values.status
         if (status == null) component.removeProperties(Property.STATUS) else component.replaceProperty(Status(statusName(status)))
         sequenceChanged = true
@@ -501,12 +538,13 @@ private fun patchComponent(
     }
 
     val slots = alarmSlots(component, times, zones, deviceZone, now)
+    var alarmsTouched = false
     if (row.reminders.reminderSet() != slots.filterNotNull().reminderSet()) {
         writeAlarms(component, slots, row.reminders, notes)
-        touched = true
+        alarmsTouched = true
     }
 
-    if (!touched) return false
+    if (!touched && !alarmsTouched) return Touch.NONE
     // RFC 5545 §3.8.7.4: the revision counter moves for the properties another client would have to
     // re-read — the times, the recurrence and the status — and not for a renamed summary.
     if (sequenceChanged) {
@@ -515,7 +553,7 @@ private fun patchComponent(
     }
     component.replaceProperty(DtStamp(Instant.ofEpochMilli(now)))
     component.replaceProperty(LastModified(Instant.ofEpochMilli(now)))
-    return true
+    return if (touched) Touch.PROPERTIES else Touch.ALARMS
 }
 
 private fun timesDiffer(values: EventValues, base: EventValues): Boolean =
@@ -556,7 +594,7 @@ private fun writeTimes(
     if (spelling.startForm == TimeForm.FLOATING && values.eventTimeZone != base?.eventTimeZone) {
         // The source's floating time was read in the device zone; if that zone has since changed,
         // the instant is what survives the patch.
-        notes += "a floating start time was written as an instant in ${values.eventTimeZone ?: deviceZone.id}"
+        notes += "DAVKeep wrote a floating start time as an instant in ${values.eventTimeZone ?: deviceZone.id}."
     }
     component.removeProperties(Property.DTSTART, Property.DTEND, Property.DURATION)
     component.replaceProperty(dateProperty(Property.DTSTART, start, startForm, values.eventTimeZone, zones, deviceZone, now))
@@ -679,7 +717,7 @@ private fun dateListProperties(
 
                 tzid != null && TimeZoneRegistry.getGlobalZoneId(tzid) == null -> {
                     // The zone is not one the platform can render; the instant is what survives.
-                    notes += "a recurrence date in $tzid was written as an instant"
+                    notes += "DAVKeep wrote a recurrence date in $tzid as an instant."
                     val zone = resolveZone(tzid, zones, deviceZone, now).zone
                     at = epochMillis(IcalDate(entry, null), zone)
                     if (at != null) utc += Instant.ofEpochMilli(at).atOffset(ZoneOffset.UTC)
@@ -700,7 +738,7 @@ private fun dateListProperties(
             properties += dateList(name, parameters, DateList(local))
         }
         if (dates.isEmpty() && utc.isEmpty() && local.isEmpty()) {
-            notes += "a recurrence date could not be written and was left out"
+            notes += "DAVKeep could not write a recurrence date and left it out."
         }
     }
     return properties
@@ -737,22 +775,47 @@ private fun alarmSlots(
  *
  * A matched alarm keeps every property it has — `REPEAT`, `DURATION`, `RELATED=END`, an absolute
  * trigger, `ATTENDEE` — which is what an untouched reminder deserves. Only an alarm whose reminder
- * row is gone is dropped, and an added row becomes a plain `DISPLAY`/`EMAIL` alarm: this is where an
- * alarm's shape can be lost, and a note says so.
+ * row is gone is dropped, and an added row becomes a plain `DISPLAY`/`EMAIL` alarm. That pair is
+ * where an alarm's shape can be lost: a dropped alarm that had one, replaced by a plain one, and a
+ * note says so then and only then. A reminder added beside the ones there were loses nothing.
  */
 private fun writeAlarms(component: VEvent, slots: List<ReminderRow?>, reminders: List<ReminderRow>, notes: MutableList<String>) {
     val left = reminders.toMutableList()
     var alarms = component.getComponentList()
+    var shapedDropped = 0
+    // The address an `EMAIL` alarm is sent to, when the source names one on an alarm it already has:
+    // nothing else on the phone says which address is the user's own.
+    val mailTo = component.getAlarms()
+        .filter { it.stringProperty(Property.ACTION).equals("EMAIL", ignoreCase = true) }
+        .firstNotNullOfOrNull { it.stringProperty(Property.ATTENDEE) }
     for ((index, alarm) in component.getAlarms().withIndex()) {
         val slot = slots.getOrNull(index) ?: continue
         val match = left.indexOfFirst { it.minutes == slot.minutes && it.method == slot.method }
-        if (match >= 0) left.removeAt(match) else alarms = alarms.remove(alarm)
+        if (match >= 0) {
+            left.removeAt(match)
+        } else {
+            alarms = alarms.remove(alarm)
+            if (hasShape(alarm)) shapedDropped++
+        }
     }
     for (reminder in left) {
-        alarms = alarms.add(alarmOf(reminder, component.stringProperty(Property.SUMMARY)))
-        notes += "a reminder was rebuilt as a plain alarm"
+        alarms = alarms.add(alarmOf(reminder, component.stringProperty(Property.SUMMARY), mailTo))
     }
+    repeat(minOf(shapedDropped, left.size)) { notes += "DAVKeep rebuilt a reminder as a plain alarm." }
     component.setComponentList(alarms)
+}
+
+/** Whether an alarm says more than `Reminders.MINUTES` and `METHOD` can: what a rebuild loses. */
+private fun hasShape(alarm: VAlarm): Boolean {
+    if (alarm.getProperty<Property>(Property.REPEAT).isPresent) return true
+    if (alarm.getProperty<Property>(Property.DURATION).isPresent) return true
+    if (alarm.getProperty<Property>(Property.ATTENDEE).isPresent) return true
+    val trigger = alarm.getProperty<Property>(Property.TRIGGER).orElse(null) ?: return false
+    if (trigger.getParameter<Parameter>(Parameter.RELATED).map { it.value.equals("END", ignoreCase = true) }.orElse(false)) {
+        return true
+    }
+    val value = runCatching { trigger.value }.getOrNull()?.trim().orEmpty()
+    return value.firstOrNull()?.isDigit() == true
 }
 
 /**
@@ -780,14 +843,33 @@ private fun Calendar.dropComponent(component: CalendarComponent) {
     setComponentList(getComponentList().remove(component))
 }
 
-/** `TRIGGER:-PT<minutes>M`, the only spelling `Reminders.MINUTES` can produce. */
-private fun alarmOf(reminder: ReminderRow, title: String?): VAlarm {
+/**
+ * `TRIGGER:-PT<minutes>M`, the only spelling `Reminders.MINUTES` can produce.
+ *
+ * RFC 5545 §3.6.6 requires a `DESCRIPTION` on a `DISPLAY` and an `EMAIL` alarm, and an `EMAIL` alarm
+ * also needs a `SUMMARY` and an `ATTENDEE`; a strict server refuses an alarm without them. The
+ * `ATTENDEE` is written only when [mailTo] knows an address, because inventing one would mail a
+ * reminder to somebody.
+ */
+private fun alarmOf(reminder: ReminderRow, title: String?, mailTo: String?): VAlarm {
+    val text = title?.takeIf { it.isNotBlank() } ?: ALARM_TEXT
     val properties = ArrayList<Property>()
-    properties += Action(if (reminder.method == AlarmMethod.EMAIL) "EMAIL" else "DISPLAY")
+    val email = reminder.method == AlarmMethod.EMAIL
+    properties += Action(if (email) "EMAIL" else "DISPLAY")
     properties += Trigger(ParameterList(), if (reminder.minutes > 0) "-PT${reminder.minutes}M" else "PT0M")
-    if (!title.isNullOrBlank()) properties += Description(title)
+    properties += Description(text)
+    if (email) {
+        properties += Summary(text)
+        // A value that is not a URI is left out rather than failing the whole upload over one alarm.
+        mailTo?.takeIf { it.isNotBlank() }
+            ?.let { address -> runCatching { Attendee(if (address.contains(':')) address else "mailto:$address") }.getOrNull() }
+            ?.let { properties += it }
+    }
     return VAlarm(PropertyList(properties))
 }
+
+/** An alarm's text when the event has no title to repeat. */
+private const val ALARM_TEXT = "Reminder"
 
 /**
  * A new `VEVENT` for a locally created exception.
@@ -976,7 +1058,7 @@ private fun dateNamed(name: String, parameters: ParameterList, value: Temporal):
 /** A resource with no stored text: every property comes from the rows, so every one has to be there. */
 private fun synthesize(rows: ResourceRows, now: Long, deviceZone: ZoneId): Serialized {
     val values = rows.master.values
-    if (values.dtStart == null) return Serialized.Held("this event has no start time")
+    if (values.dtStart == null) return Serialized.Held(HoldReason.NEW_WITHOUT_START)
     val notes = ArrayList<String>()
     val zones = IcalZoneIndex.of(emptyList())
 
@@ -996,7 +1078,7 @@ private fun synthesize(rows: ResourceRows, now: Long, deviceZone: ZoneId): Seria
     writeTimes(master, values, null, Spelling(null, null, null), isMaster = true, zones, deviceZone, now, notes)
     for (line in columnLines(values.rrule)) {
         val rule = runCatching { RRule<LocalDateTime>(ParameterList(), line) }.getOrNull()
-        if (rule == null) notes += "a recurrence rule could not be written and was left out" else master.addProperties(listOf(rule))
+        if (rule == null) notes += "DAVKeep could not write a recurrence rule and left it out." else master.addProperties(listOf(rule))
     }
     val cancelled = rows.overrides.filter { it.deleted }.mapNotNull { row ->
         row.originalInstanceTime?.let {

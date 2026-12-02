@@ -2,8 +2,12 @@ package app.davkeep.ui
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import app.davkeep.sync.RunEnd
+import app.davkeep.sync.RunKind
 
 /**
  * §8's missed-slot evidence, exercised without a device.
@@ -96,9 +100,9 @@ class MissedSyncEvidenceTest {
             status = AccountStatus.OK,
             summary = null,
             collections = emptyList(),
-            automatic = false,
+            kind = RunKind.MANUAL,
             intervalSeconds = fifteenMinutes,
-        )
+        )!!
 
         assertEquals(at(0), after.lastAutomaticAt)
         assertEquals(3, after.missedSlots)
@@ -113,12 +117,64 @@ class MissedSyncEvidenceTest {
             status = AccountStatus.OK,
             summary = null,
             collections = emptyList(),
-            automatic = true,
+            kind = RunKind.SCHEDULED,
             intervalSeconds = fifteenMinutes,
-        )
+        )!!
 
         assertEquals(0, after.missedSlots)
         assertEquals(at(20), after.lastAutomaticAt)
+    }
+
+    @Test
+    fun `an upload run is not the schedule firing either`() {
+        // A provider going dirty asks for an upload whenever the user edits something, so it says
+        // nothing about the schedule.
+        val after = mergeRun(
+            previous = report(lastAutomaticAt = at(0), missedSlots = 3),
+            authority = "com.android.contacts",
+            atMillis = at(600),
+            status = AccountStatus.OK,
+            summary = null,
+            collections = emptyList(),
+            kind = RunKind.UPLOAD,
+            intervalSeconds = fifteenMinutes,
+        )!!
+
+        assertEquals(at(0), after.lastAutomaticAt)
+        assertEquals(3, after.missedSlots)
+        assertEquals(at(600), after.lastSyncAt)
+    }
+
+    @Test
+    fun `a cancelled run leaves the record as it was`() {
+        val previous = report(lastAutomaticAt = at(0), missedSlots = 3)
+
+        val after = mergeRun(
+            previous = previous,
+            authority = "com.android.contacts",
+            atMillis = at(600),
+            status = AccountStatus.FAILED,
+            summary = "This sync stopped before it finished.",
+            collections = emptyList(),
+            kind = RunKind.SCHEDULED,
+            end = RunEnd.Cancelled,
+            intervalSeconds = fifteenMinutes,
+        )
+
+        assertSame(previous, after)
+        assertNull(
+            mergeRun(
+                previous = null,
+                authority = "com.android.contacts",
+                atMillis = at(600),
+                status = AccountStatus.FAILED,
+                summary = null,
+                collections = emptyList(),
+                kind = RunKind.SCHEDULED,
+                end = RunEnd.Cancelled,
+                intervalSeconds = fifteenMinutes,
+            ),
+        )
     }
 
     @Test
@@ -159,9 +215,9 @@ class MissedSyncEvidenceTest {
             status = AccountStatus.OK,
             summary = null,
             collections = listOf(CollectionReport("another-collection", CollectionOutcome.OK)),
-            automatic = true,
+            kind = RunKind.SCHEDULED,
             intervalSeconds = fifteenMinutes,
-        )
+        )!!
 
         assertTrue(after.batteryPromptDismissed)
         // The previous authority's verdict and the Collections it reported survive a run by the

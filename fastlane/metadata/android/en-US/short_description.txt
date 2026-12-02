@@ -1,1 +1,1 @@
-CalDAV/CardDAV sync for servers behind headers or a client certificate
+Sync contacts and calendars from CalDAV and CardDAV servers behind a proxy

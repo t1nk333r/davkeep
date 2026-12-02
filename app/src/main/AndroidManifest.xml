@@ -46,9 +46,8 @@
         <activity
             android:name=".ui.AccountSetupActivity"
             android:exported="false"
-            android:label="@string/title_add_account" />
+            android:label="@string/add_account" />
 
-        <!-- Reached from Settings only; it reads this app's own file and shows it to the user. -->
         <!-- One Collection's settings. Reached from its row on the accounts screen; the row
              carries the summary, this carries the switches and what they mean. -->
         <activity
@@ -57,9 +56,11 @@
             android:label="@string/app_name"
             android:parentActivityName=".ui.SettingsActivity" />
 
+        <!-- Reached from Settings only; it reads this app's own file and shows it to the user. -->
         <activity
             android:name=".ui.LogsActivity"
-            android:exported="false" />
+            android:exported="false"
+            android:label="@string/log_screen_title" />
 
         <!-- Authenticator: holds the account the sync framework keys on. -->
         <service

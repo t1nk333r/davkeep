@@ -37,17 +37,24 @@ internal object ImportedCertificateSecrets {
  * Holds the Account's imported PKCS#12 identity, re-wrapped under a passphrase generated here.
  *
  * Two rules shape it. The passphrase the user typed is never persisted: it is commonly reused for
- * other things, and an archive this app now holds is no reason to keep it. And a stored copy that
- * will not open is deleted rather than reported, because after a device restore the ciphertext
- * comes back without the Keystore key that made it, and an Account that failed on every request
- * forever would be worse than one whose certificate has to be imported again.
+ * other things, and an archive this app now holds is no reason to keep it. And a read never deletes.
+ * A stored copy that will not open reads back as no identity, and both records stay where they are
+ * until the user imports the archive again or removes the Account. A read is the wrong place to
+ * decide a copy is gone for good: the Keystore can refuse for a moment — a locked device, a key
+ * service that has not started yet — and a copy deleted then is a certificate the user has to find
+ * and import again for nothing. After a device restore the copy never opens, and that reads back
+ * as no identity every time, which is what the settings screen and the error classifier report.
  *
  * Nothing here reports what it observed: the caller decides whether to ask for the archive again.
  */
-class ClientCertificateStoreImpl(
-    context: Context,
-    private val credentials: CredentialStore = KeystoreCredentialStore(context),
+class ClientCertificateStoreImpl internal constructor(
+    private val credentials: CredentialStore,
 ) : ClientCertificateStore {
+
+    constructor(
+        context: Context,
+        credentials: CredentialStore = KeystoreCredentialStore(context),
+    ) : this(credentials)
 
     private val random = SecureRandom()
 
@@ -80,21 +87,21 @@ class ClientCertificateStoreImpl(
     /**
      * What the stored archive says about itself. An expired certificate is reported as expired and
      * still returned: refusing it here would take the server's decision away from the server.
+     *
+     * Null when none is installed, and null when the stored copy will not open, which is left in
+     * place: see the class comment.
      */
     override fun info(account: Account): ClientCertificateInfo? =
         when (val content = readStored(account)) {
-            null -> null
             is Pkcs12Content.Identity -> Pkcs12.describe(content.chain, System.currentTimeMillis())
-            Pkcs12Content.WrongPassphrase, Pkcs12Content.NotAPkcs12, Pkcs12Content.NoPrivateKey ->
-                forgetUnreadable(account)
+            null, Pkcs12Content.WrongPassphrase, Pkcs12Content.NotAPkcs12, Pkcs12Content.NoPrivateKey -> null
         }
 
+    /** The identity, or null when none is installed or the stored copy will not open. Never deletes. */
     override fun identity(account: Account): ClientIdentity? =
         when (val content = readStored(account)) {
-            null -> null
             is Pkcs12Content.Identity -> ClientIdentity(content.privateKey, content.chain)
-            Pkcs12Content.WrongPassphrase, Pkcs12Content.NotAPkcs12, Pkcs12Content.NoPrivateKey ->
-                forgetUnreadable(account)
+            null, Pkcs12Content.WrongPassphrase, Pkcs12Content.NotAPkcs12, Pkcs12Content.NoPrivateKey -> null
         }
 
     override fun remove(account: Account) {
@@ -107,7 +114,7 @@ class ClientCertificateStoreImpl(
      *
      * A pair with only one half in place — or one the Keystore can no longer open, which is what a
      * restore from another device leaves behind — reads back as an unusable archive rather than as
-     * "no certificate", so the caller drops both records instead of leaving half an identity behind.
+     * "no certificate". Neither is deleted here; [import] replaces both halves, and [remove] takes both.
      */
     private fun readStored(account: Account): Pkcs12Content? {
         val archive = secret(account, ImportedCertificateSecrets.ARCHIVE)
@@ -132,15 +139,6 @@ class ClientCertificateStoreImpl(
         credentials.get(account, key)?.let { Secret.Value(it) } ?: Secret.Absent
     } catch (e: CredentialsUnreadableException) {
         Secret.Unreadable
-    }
-
-    /**
-     * Drops a copy that will not open. Keeping it would fail every request from now on, and the one
-     * thing the user can do about it — import the archive again — needs those records gone.
-     */
-    private fun forgetUnreadable(account: Account): Nothing? {
-        remove(account)
-        return null
     }
 
     private sealed interface Secret {

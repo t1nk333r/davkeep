@@ -10,7 +10,9 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 
 /**
- * An [Interceptor.Chain] that records the request it is handed and answers with a bare 200.
+ * An [Interceptor.Chain] that records the request it is handed and answers it, with a bare 200
+ * unless [respond] says otherwise. [respond] may also throw, which is how a test stands in for a
+ * connection that failed.
  *
  * OkHttp's Android artifact reaches for `android.util.Log` while a *client* is being built, so a test
  * that wanted a real client would need an Android runtime. An interceptor's own contract needs none:
@@ -19,20 +21,17 @@ import okhttp3.ResponseBody.Companion.toResponseBody
  */
 internal class FakeChain(
     private val request: Request,
+    private val respond: (Request) -> Response,
     private val onProceed: (Request) -> Unit,
 ) : Interceptor.Chain {
+
+    constructor(request: Request, onProceed: (Request) -> Unit) : this(request, { answer(it, 200) }, onProceed)
 
     override fun request(): Request = request
 
     override fun proceed(request: Request): Response {
         onProceed(request)
-        return Response.Builder()
-            .request(request)
-            .protocol(Protocol.HTTP_1_1)
-            .code(200)
-            .message("OK")
-            .body("".toResponseBody(null))
-            .build()
+        return respond(request)
     }
 
     override fun connection(): Connection? = null
@@ -51,3 +50,14 @@ internal class FakeChain(
 
     override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
 }
+
+/** A response to [request] with [code] and, when given, a `Location` header. */
+internal fun answer(request: Request, code: Int, location: String? = null): Response =
+    Response.Builder()
+        .request(request)
+        .protocol(Protocol.HTTP_1_1)
+        .code(code)
+        .message("Status $code")
+        .apply { location?.let { header("Location", it) } }
+        .body("".toResponseBody(null))
+        .build()

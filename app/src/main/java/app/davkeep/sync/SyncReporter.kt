@@ -3,6 +3,7 @@ package app.davkeep.sync
 import android.accounts.Account
 import app.davkeep.core.DavCollection
 import app.davkeep.core.ErrorClass
+import app.davkeep.core.HeldReason
 import app.davkeep.core.SyncError
 
 /** The Account-level rollup of §5: one broken Collection must never mask the others. */
@@ -48,6 +49,17 @@ data class CollectionOutcome(
     val truncated: Boolean = false,
     /** True when a sync token the server no longer knew made this run list in full instead. */
     val relisted: Boolean = false,
+    /**
+     * Why the changes step U kept on the phone were kept, by reason. Every one of them is also in
+     * [pending]: this says why, and [pending] says how many are still waiting.
+     */
+    val held: Map<HeldReason, Int> = emptyMap(),
+    /** Changes undone rather than sent, with the server's version put back (a meeting, for one). */
+    val undone: Int = 0,
+    /** Resources whose server copy was not applied because their rows hold an unsent edit. */
+    val heldBack: Int = 0,
+    /** Bodies the server sent that the mapper could not read. */
+    val unreadable: Int = 0,
 ) {
     internal constructor(
         collection: DavCollection,
@@ -62,9 +74,13 @@ data class CollectionOutcome(
         missing: Int = 0,
         truncated: Boolean = false,
         relisted: Boolean = false,
+        held: Map<HeldReason, Int> = emptyMap(),
+        undone: Int = 0,
+        heldBack: Int = 0,
+        unreadable: Int = 0,
     ) : this(
         collection.id, collection.displayName, error, written, deleted, uploaded, pending, refused,
-        conflicts, unchanged, missing, truncated, relisted,
+        conflicts, unchanged, missing, truncated, relisted, held, undone, heldBack, unreadable,
     )
 
     /** True when this run ended knowing less than the Collection was going to tell it. */
@@ -84,27 +100,70 @@ data class CollectionOutcome(
             (error != null && error.errorClass != ErrorClass.ORIGIN_REFUSED_INFO)
 }
 
+/** What started a run, read from the extras the framework handed it. */
+enum class RunKind {
+    /** The framework's own run: a periodic slot or a network tickle. */
+    SCHEDULED,
+
+    /** The framework's run after a provider reported a local edit: step U and nothing else. */
+    UPLOAD,
+
+    /** The user asked, with Sync now or by pulling to refresh in another app. */
+    MANUAL,
+}
+
+/** What made a run stop before it reached every Collection it set out to sync. */
+enum class StopCause {
+    /** A credential, certificate or proxy failure that the next Collection would meet as well. */
+    CREDENTIALS,
+
+    /** The phone's contacts or calendar provider refused a write. */
+    LOCAL_STORAGE,
+
+    /** The run could not build its HTTP client, so no Collection was reached. */
+    CLIENT,
+}
+
+/** How a run ended, as one value rather than a set of flags a reader has to combine. */
+sealed interface RunEnd {
+    /** Every Collection the run set out to sync was visited. Each one's own outcome says how it went. */
+    data object Finished : RunEnd
+
+    /** The framework or the user cancelled the run. It says nothing about the server. */
+    data object Cancelled : RunEnd
+
+    /** The Account was removed from the phone, or its record is missing. */
+    data object AccountGone : RunEnd
+
+    /** A manual run of an authority with no Collection selected. Only a manual run reports this. */
+    data object NothingSelected : RunEnd
+
+    /** The run stopped for [cause], leaving [skipped] Collections it set out to sync unvisited. */
+    data class StoppedEarly(val cause: StopCause, val skipped: Int) : RunEnd
+}
+
 /** Everything one run of one Account did. */
 data class AccountSyncReport(
     val account: Account,
     val authority: String,
     val status: AccountSyncStatus,
     val collections: List<CollectionOutcome>,
-    /** True when a terminal auth failure stopped the run before the remaining Collections. */
-    val aborted: Boolean,
+    /** How the run ended. A [RunEnd.StoppedEarly] names the Collections it never reached. */
+    val end: RunEnd,
     /** Set when the run failed outside any Collection — no usable Account, no usable client. */
     val error: SyncError?,
     val finishedAt: Long,
     /**
-     * Whether the framework started this run, as opposed to the user asking for it.
+     * What started the run.
      *
-     * The distinction is §8's evidence and nothing else's: an automatic run is a scheduled slot
-     * that either arrived or did not, while a manual one happens whenever the user presses a button
-     * and therefore says nothing about the schedule in either direction. Without this flag a manual
-     * run would look exactly like an automatic one, and a "Sync now" between two missed slots would
-     * be read as the schedule recovering.
+     * The distinction is §8's evidence: a [RunKind.SCHEDULED] run is a slot that either arrived or
+     * did not, while a manual one happens whenever the user presses a button and an upload run
+     * whenever a provider goes dirty, so neither says anything about the schedule. Without it a
+     * "Sync now" between two missed slots would be read as the schedule recovering.
      */
-    val automatic: Boolean,
+    val kind: RunKind,
+    /** Eight hex characters, new for each run, so the log can group the lines one run wrote. */
+    val runId: String,
 )
 
 /**

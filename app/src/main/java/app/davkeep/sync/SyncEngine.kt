@@ -6,6 +6,10 @@ import android.content.SyncResult
 import android.os.Bundle
 import io.ktor.http.Url
 import java.util.UUID
+import java.util.concurrent.CancellationException
+import kotlin.random.Random
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import app.davkeep.core.AccountStore
 import app.davkeep.core.ChangeKind
 import app.davkeep.core.CollectionState
@@ -15,11 +19,13 @@ import app.davkeep.core.DavAccount
 import app.davkeep.core.DavCollection
 import app.davkeep.core.DavHttpClientFactory
 import app.davkeep.core.ErrorClass
+import app.davkeep.core.HeldReason
 import app.davkeep.core.LocalChange
 import app.davkeep.core.ProviderMapper
 import app.davkeep.core.RemoteItem
 import app.davkeep.core.SyncError
 import app.davkeep.core.SyncErrorClassifier
+import app.davkeep.core.UploadResult
 
 /** §6 step 3 keeps traffic moving: a non-user-initiated sync stalling for 60s gets cancelled. */
 internal const val MULTIGET_BATCH_SIZE = 50
@@ -73,6 +79,11 @@ private val ACCOUNT_ABORTING_CLASSES = setOf(
  * Retrying is the framework's: the outcome is expressed in the [SyncResult] counters and nothing
  * here loops.
  *
+ * Cancelling is the framework's too, and a cancelled run is not a failed one. It is checked between
+ * Collections, before every batch and every upload, and right after the walk; a failure met while it
+ * is set is the cancellation showing through a socket, not the server's answer. A cancelled run
+ * reports [RunEnd.Cancelled], records no error and touches no counter, and then rethrows.
+ *
  * A run begins with §8's pre-flight rather than with the first Collection: [extras] says whether the
  * user asked for this run, and the answer decides whether the Account's own unmetered-only setting
  * and its empty selection apply to it at all.
@@ -108,10 +119,34 @@ class SyncEngine(
     ) {
         val outcomes = mutableListOf<CollectionOutcome>()
 
-        // Read once, at the top: every exit from this method reports through it, and §8's missed-slot
-        // evidence has to be able to tell the framework's own runs from the user's.
-        val manual = extras.getBoolean(ContentResolver.SYNC_EXTRAS_MANUAL, false)
-        val automatic = !manual
+        // Read once, at the top: every exit from this method reports through them. §8's missed-slot
+        // evidence has to be able to tell the framework's own runs from the user's, and the log
+        // groups what one run wrote by its id.
+        val kind = runKindOf(extras)
+        val runId = newRunId()
+
+        try {
+            syncAccount(account, extras, result, kind, runId, outcomes, isCancelled)
+        } catch (e: CancellationException) {
+            // Whatever the run had done stands, and the report says it was cut short rather than
+            // what it concluded: a cancel says nothing about the server.
+            withContext(NonCancellable) {
+                report(account, outcomes, RunEnd.Cancelled, error = null, kind = kind, runId = runId)
+            }
+            throw e
+        }
+    }
+
+    private suspend fun syncAccount(
+        account: Account,
+        extras: Bundle,
+        result: SyncResult,
+        kind: RunKind,
+        runId: String,
+        outcomes: MutableList<CollectionOutcome>,
+        isCancelled: () -> Boolean,
+    ) {
+        val manual = kind == RunKind.MANUAL
 
         // What the framework asks for when a provider reports a dirtying write. Such a run has one
         // job, and the Collections below are the ones it has it for.
@@ -121,7 +156,7 @@ class SyncEngine(
             ensureAccountRegistered(account)
         } catch (e: AccountVanishedException) {
             result.databaseError = true
-            report(account, outcomes, aborted = true, error = null, automatic = automatic)
+            report(account, outcomes, RunEnd.AccountGone, error = null, kind = kind, runId = runId)
             return
         }
 
@@ -129,16 +164,17 @@ class SyncEngine(
             accountStore.load(account)
         } catch (e: CredentialsUnreadableException) {
             // The Account survived a device restore; its Credentials did not. §5 class 5.
-            val error = ErrorMapping(classifier, certificateOffered = false, certificateConfigured = false)
+            val error = ErrorMapping(classifier, certificateOffered = { false }, certificateConfigured = false)
                 .classify(e, method = null)
             record(result, error)
-            report(account, outcomes, aborted = true, error = error, automatic = automatic)
+            val end = RunEnd.StoppedEarly(StopCause.CREDENTIALS, skipped = storedCollectionCount(account))
+            report(account, outcomes, end, error = error, kind = kind, runId = runId)
             return
         }
         if (davAccount == null) {
             // Removed between the two reads, or its record was never completed.
             result.databaseError = true
-            report(account, outcomes, aborted = true, error = null, automatic = automatic)
+            report(account, outcomes, RunEnd.AccountGone, error = null, kind = kind, runId = runId)
             return
         }
 
@@ -153,10 +189,11 @@ class SyncEngine(
         ) {
             RunDecision.Proceed -> Unit
 
-            // §5's OK with no Collections, which is the honest answer and leaves a deferral ended
-            // by this run cleared.
+            // A run with nothing to do is not news, so it is not reported: a calendar job with no
+            // calendar selected used to write "nothing to do" to the log every interval. Only the
+            // user asking gets an answer, because they are waiting for one.
             RunDecision.NothingToDo -> {
-                report(account, outcomes, aborted = false, error = null, automatic = automatic)
+                if (manual) report(account, outcomes, RunEnd.NothingSelected, error = null, kind = kind, runId = runId)
                 return
             }
 
@@ -173,81 +210,140 @@ class SyncEngine(
         // its own clients, so there is nothing open here to spend, and what it stores is the
         // selection the Collection loop below works from.
         //
-        // The day gates every run that reaches here, and `manual` is deliberately not an arm of it.
-        // §8's manual half of re-enumeration is the settings screen's Check collections — a gesture
-        // that asks for the walk — where this is a gesture that asks for a sync; one of those
-        // reaches both authorities, so honouring it here would spend the day's walk twice on a
-        // request that did not make it. The cadence is one walk per Account per day, which is only
-        // true if the settings screen's walk spends the same day (see `SettingsActivity`).
-        if (EnumerationDue.decide(preferences.lastEnumeratedAt(account), clock())) {
+        // An upload run never walks: it exists to send an edit the moment it is made, and a walk in
+        // front of it is the delay it exists to avoid.
+        //
+        // The day gates every other run, and `manual` is deliberately not an arm of it. §8's manual
+        // half of re-enumeration is the settings screen's Check collections — a gesture that asks
+        // for the walk — where this is a gesture that asks for a sync; one of those reaches both
+        // authorities, so honouring it here would spend the day's walk twice on a request that did
+        // not make it. The cadence is one walk per Account per day, which is only true if the
+        // settings screen's walk spends the same day (see `SettingsActivity`).
+        if (!uploadOnly && EnumerationDue.decide(
+                lastSuccess = preferences.lastEnumeratedAt(account),
+                lastAttempt = preferences.lastEnumerationAttemptAt(account),
+                failures = preferences.enumerationFailures(account),
+                now = clock(),
+            )
+        ) {
+            // A cancel that came before the run's job was known is only a flag or an interrupt of
+            // the run's thread, and the walk below runs on another thread that neither reaches.
+            if (isCancelled()) throw CancellationException("the run was cancelled")
+            // Stamped before the walk, so a walk this process does not survive still counts as one.
+            preferences.setLastEnumerationAttemptAt(account, clock())
+            val loaded: DavAccount = davAccount
             val walked = try {
-                enumerator.enumerate(account, davAccount)
+                // On an IO thread a cancel interrupts, so the framework's cancel stops a walk that is
+                // blocked on a slow server instead of waiting out its timeouts. A walk that stored
+                // its result before the cancel landed is stamped all the same; see below.
+                walkCancellably<List<DavCollection>>(
+                    onFinished = { preferences.setLastEnumeratedAt(account, clock()) },
+                ) {
+                    enumerator.enumerate(account, loaded, runId)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // §8's rule for this step, enforced here rather than left to the walk: the Collections
                 // already stored are what the run is for, so a walk that cannot be made — or whose
                 // result cannot be stored — leaves this run to do exactly what it would have done had
-                // the day not been up. Nothing below reads this, no counter moves, and no error is
-                // recorded: the walk reports itself through the log, and the next run tries again.
+                // the day not been up. No counter moves and no error is recorded: the walk reports
+                // itself through the log, and the backoff decides when it is tried again.
                 null
             }
             if (walked != null) {
-                // Stamped only now, after a walk that ran to the end and was stored: one that failed
-                // is retried by the next run instead of being suppressed for a day.
-                preferences.setLastEnumeratedAt(account, clock())
-                // And the run continues from the selection the walk left rather than the one it
+                // Already stamped by [walkCancellably], as soon as the walk was known to have run to
+                // the end and been stored, and before any cancel is rethrown: a walk that finished
+                // just ahead of a cancel has stored its result, and leaving it unstamped would repeat
+                // it an hour later instead of a day later. That also put the backoff back at its
+                // first step.
+                //
+                // The run continues from the selection the walk left rather than the one it
                 // loaded. A Collection the walk has just marked unavailable is one the server no
                 // longer lists, and syncing it would report the server's own answer — a 404 on a
                 // calendar that is gone — as this run's failure.
                 davAccount = davAccount.copy(collections = walked)
+            } else if (!isCancelled()) {
+                // A walk cut short by a cancel returns null too, and is neither a failure nor a
+                // success, so only a null without a cancel counts against the backoff.
+                preferences.recordEnumerationFailure(account)
             }
+            if (isCancelled()) throw CancellationException("the run was cancelled during discovery")
+        }
+        if (isCancelled()) throw CancellationException("the run was cancelled")
+
+        // An upload-only run sends, and only sends: a Collection nobody has made writable has nothing
+        // to send under any circumstances, so it is not visited at all rather than refused — the
+        // periodic run is where a read-only Collection's edits are reverted.
+        val eligible = collectionsOf(davAccount).filter { !uploadOnly || it.writable }
+
+        // Nothing to visit, after the walk: it may have retired the last selected Collection, or this
+        // is an upload run with nothing writable. Neither is reported, for the reason NothingToDo is
+        // not. An upload run in particular lands moments after the periodic run that refused an edit,
+        // and a clean report from it would speak last and hide the refusal. [emptyRunEnd] says when
+        // the user asking gets an answer.
+        if (eligible.isEmpty()) {
+            emptyRunEnd(manual = manual, uploadOnly = uploadOnly)?.let { end ->
+                report(account, outcomes, end, error = null, kind = kind, runId = runId)
+            }
+            return
         }
 
         val httpClient = try {
             httpClientFactory.create(davAccount)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            val error = ErrorMapping(classifier, certificateOffered = false, certificateConfigured = false)
+            val error = ErrorMapping(classifier, certificateOffered = { false }, certificateConfigured = false)
                 .classify(e, method = null)
             record(result, error)
-            report(account, outcomes, aborted = true, error = error, automatic = automatic)
+            // A certificate that is gone or Credentials that will not decrypt are the Account's
+            // failure; anything else kept the client from being built at all.
+            val cause = if (error.errorClass in ACCOUNT_ABORTING_CLASSES) StopCause.CREDENTIALS else StopCause.CLIENT
+            report(account, outcomes, RunEnd.StoppedEarly(cause, eligible.size), error = error, kind = kind, runId = runId)
             return
         }
 
         val http = openDavHttpSession(httpClient)
-        var aborted = false
-        try {
-            for (collection in collectionsOf(davAccount)) {
-                if (isCancelled()) break
+        val end: RunEnd = try {
+            for (collection in eligible) {
+                if (isCancelled()) throw CancellationException("the run was cancelled")
 
-                // An upload-only run sends, and only sends: a Collection nobody has made writable has
-                // nothing to send under any circumstances, so it is not visited at all rather than
-                // refused — the periodic run is where a read-only Collection's edits are reverted.
-                if (uploadOnly && !collection.writable) continue
-
-                val outcome = syncCollection(account, davAccount, http, collection, result, uploadOnly)
+                val outcome = syncCollection(account, davAccount, http, collection, uploadOnly, isCancelled)
                 outcomes += outcome
 
-                if (outcome.abortsAccount) {
-                    aborted = true
-                    break
-                }
+                if (outcome.abortsAccount) break
             }
+            runEndAfter(eligible.size, outcomes)
         } catch (e: AccountVanishedException) {
             // Everything written so far stands; the provider reaps it with the Account. What must not
             // happen is more writing, or a CTag claiming a Collection that will not be finished.
             result.databaseError = true
-            aborted = true
+            RunEnd.AccountGone
+        } catch (e: LocalStoreException) {
+            // The phone's own provider refused a write. Every later Collection would meet the same
+            // provider, and the server has done nothing wrong, so no Collection is blamed for it. The
+            // Collection it happened in is not counted as skipped: it was reached.
+            result.databaseError = true
+            RunEnd.StoppedEarly(StopCause.LOCAL_STORAGE, skippedAfter(eligible.size, outcomes.size + 1))
         } finally {
             http.close()
         }
 
-        // An upload-only run that found no writable Collection visited nothing, learned nothing and
-        // has nothing to say. Reporting it would overwrite the account's status with a clean "no
-        // Collections are selected" — which is how a refusal came to be hidden: the framework starts
-        // one of these the moment a provider goes dirty, so it lands moments after the periodic run
-        // that refused the edit and speaks last.
-        if (uploadOnly && outcomes.isEmpty() && !aborted) return
+        // Recorded only now, once the run is known not to have been cancelled: a cancelled run
+        // touches no counter, and the framework would otherwise back off from a run it stopped.
+        for (outcome in outcomes) outcome.error?.let { record(result, it) }
+        report(account, outcomes, end, error = null, kind = kind, runId = runId)
+    }
 
-        report(account, outcomes, aborted = aborted, error = null, automatic = automatic)
+    /**
+     * How many Collections the Account's stored record selects for this authority, read without
+     * Credentials, for a run that could not load the record with them. Zero when even that fails.
+     */
+    private fun storedCollectionCount(account: Account): Int = try {
+        accountStore.list().firstOrNull { it.label == account.name }?.let { collectionsOf(it).size } ?: 0
+    } catch (e: Exception) {
+        0
     }
 
     /**
@@ -261,11 +357,10 @@ class SyncEngine(
         davAccount: DavAccount,
         http: DavHttpSession,
         collection: DavCollection,
-        result: SyncResult,
         uploadOnly: Boolean,
+        isCancelled: () -> Boolean,
     ): CollectionOutcome {
         val startedAt = clock()
-        val state = mapper.readState(account, collection)
         val session = CollectionSession(http.client, collection, http::startOperation)
         val errors = errorMapping(davAccount, http)
 
@@ -274,6 +369,12 @@ class SyncEngine(
         var uploads = Uploads()
 
         return try {
+            // The first provider read of the Collection, inside the try like every other: a provider
+            // that fails here (a full disk, a corrupt database) ends the run as this phone's storage
+            // failing, through the catch below, instead of escaping every handler and taking the
+            // sync thread down with no report at all.
+            val state = mapper.readState(account, collection)
+
             // §6 step 2, before anything is sent: what the provider shows about the Collection itself
             // — a calendar's access level — is refreshed on every run, because a Collection whose CTag
             // never moves would otherwise never learn that the user changed the setting.
@@ -283,7 +384,7 @@ class SyncEngine(
             // Collection dirty, and a Collection whose only change is local has to be sent even though
             // its CTag has not moved; the other half of the reason is the fetch below, which replaces
             // a resource's rows wholesale and would discard an edit that has not left the phone yet.
-            uploads = uploadChanges(account, collection, session, errors)
+            uploads = uploadChanges(account, collection, session, errors, isCancelled)
 
             // What a revert left behind is fetched here, by href, before any listing runs — and it
             // is read from the rows rather than carried from step U, because a revert an earlier
@@ -314,13 +415,16 @@ class SyncEngine(
             val owed = plan.full - uploads.held
             val failure = uploads.error
             val restore = if (failure == null) {
-                restoreReverted(account, collection, session, owed, plan.conflicted)
+                restoreReverted(account, collection, session, owed, plan.conflicted, isCancelled)
             } else {
                 try {
-                    restoreReverted(account, collection, session, owed, plan.conflicted)
+                    restoreReverted(account, collection, session, owed, plan.conflicted, isCancelled)
                 } catch (e: AccountVanishedException) {
                     throw e
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
+                    rethrowIfNotTheServers(e, isCancelled)
                     // Not reported on its own: the run already reports step U's error, and every
                     // resource this failed to fetch is counted as missing in the outcome below.
                     Restore(unanswered = owed + plan.conflicted)
@@ -329,31 +433,14 @@ class SyncEngine(
 
             // Step U ended the Collection: the listing would meet the same failure, and the changes it
             // never reached are still DIRTY for the next run.
-            if (failure != null) {
-                record(result, failure)
-                return uploads.outcome(collection).copy(
-                    written = restore.written,
-                    deleted = restore.deleted,
-                    pending = pendingAfter(uploads, restore),
-                    conflicts = uploads.conflicts + restore.conflicts,
-                    missing = restore.unanswered.size,
-                )
-            }
+            if (failure != null) return uploads.outcomeAfter(collection, restore)
 
             // An upload-only run stops here, with no listing and no state write: the framework asked
             // for the uploads, and the periodic run is what lists. A revert no longer makes it carry
             // on — the rows it gave back were fetched above, which is what the listing was for. A
             // resource the restore did not get back is counted, so the run does not report as done
             // while a row still holds the edit it gave up.
-            if (uploadOnly) {
-                return uploads.outcome(collection).copy(
-                    written = restore.written,
-                    deleted = restore.deleted,
-                    pending = pendingAfter(uploads, restore),
-                    conflicts = uploads.conflicts + restore.conflicts,
-                    missing = restore.unanswered.size,
-                )
-            }
+            if (uploadOnly) return uploads.outcomeAfter(collection, restore)
 
             // The answer this run got, carried into step 7's state write: the poll path must not
             // overwrite what the probe just learned.
@@ -375,7 +462,7 @@ class SyncEngine(
                         newToken = report.token,
                         supportsSyncCollection = true,
                         capabilityCheckedAt = startedAt,
-                        result = result,
+                        isCancelled = isCancelled,
                         restore = restore,
                         relisted = report.relisted,
                     )
@@ -389,14 +476,18 @@ class SyncEngine(
 
             poll(
                 account, collection, session, state, uploads,
-                supportsSyncCollection, capabilityCheckedAt, restore, result,
+                supportsSyncCollection, capabilityCheckedAt, restore, isCancelled,
             )
         } catch (e: AccountVanishedException) {
             throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: LocalStoreException) {
+            throw e
         } catch (e: Exception) {
-            val error = errors.classify(e, session.lastMethod)
-            record(result, error)
-            uploads.outcome(collection, error)
+            rethrowIfNotTheServers(e, isCancelled)
+            // Recorded on the framework's counters by the caller, once the run is known to stand.
+            uploads.outcome(collection, errors.classify(e, session.lastMethod))
         }
     }
 
@@ -410,18 +501,11 @@ class SyncEngine(
         supportsSyncCollection: Boolean?,
         capabilityCheckedAt: Long,
         restore: Restore,
-        result: SyncResult,
+        isCancelled: () -> Boolean,
     ): CollectionOutcome {
         val ctag = session.ctag()
         if (ctag != null && ctag == state.ctag)
-            return uploads.outcome(collection).copy(
-                written = restore.written,
-                deleted = restore.deleted,
-                pending = pendingAfter(uploads, restore),
-                conflicts = uploads.conflicts + restore.conflicts,
-                missing = restore.unanswered.size,
-                unchanged = true,
-            )
+            return uploads.outcomeAfter(collection, restore).copy(unchanged = true)
 
         return applyChanges(
             account, collection, session, session.members(), uploads,
@@ -431,7 +515,7 @@ class SyncEngine(
             newToken = null,
             supportsSyncCollection = supportsSyncCollection,
             capabilityCheckedAt = capabilityCheckedAt,
-            result = result,
+            isCancelled = isCancelled,
             restore = restore,
         )
     }
@@ -451,7 +535,7 @@ class SyncEngine(
         newToken: String?,
         supportsSyncCollection: Boolean?,
         capabilityCheckedAt: Long,
-        result: SyncResult,
+        isCancelled: () -> Boolean,
         /** What the fetch of what a revert left already wrote and deleted, and what it did not get. */
         restore: Restore = Restore(written = 0, deleted = 0, unanswered = emptySet()),
         relisted: Boolean = false,
@@ -475,8 +559,11 @@ class SyncEngine(
         // the bodies they belong to, so a later diff cannot see a body without its ETag. The ETag
         // stored is the listing's, which is the one the next run's diff compares against.
         var written = restore.written
+        var heldBack = restore.heldBack
+        var unreadable = restore.unreadable
         val fetched = HashSet<String>(wanted.size)
         for (batch in wanted.entries.chunked(MULTIGET_BATCH_SIZE)) {
+            if (isCancelled()) throw CancellationException("the run was cancelled")
             ensureAccountRegistered(account)
 
             val answer = session.multiget(batch.map { Url(it.value.href) })
@@ -486,7 +573,10 @@ class SyncEngine(
             if (bodies.isEmpty()) continue
 
             val etags = batch.associate { it.key to it.value.etag }.filterKeys { it in bodies }
-            written += mapper.upsert(account, collection, bodies.mapValues { it.value.text }, etags)
+            val upserted = mapper.upsert(account, collection, bodies.mapValues { it.value.text }, etags)
+            written += upserted.written
+            heldBack += upserted.heldBack
+            unreadable += upserted.unreadable
             fetched += bodies.keys
         }
 
@@ -508,8 +598,9 @@ class SyncEngine(
         // answer about part of a Collection, and deleting everything it did not mention would take
         // the rest of the Collection with it.
         val deleted = restore.deleted + (
-            if (members.completed) deleteMissing(account, collection, members, keptHrefs(fullListing, local.keys, members))
-            else 0
+            keptHrefsIfComplete(fullListing, local.keys, members)
+                ?.let { deleteMissing(account, collection, members, it) }
+                ?: 0
             )
 
         // Nothing clears a dirty flag here. A row is clean again only once `markUploaded` has stored
@@ -557,6 +648,10 @@ class SyncEngine(
             missing = missing + stranded,
             truncated = members.truncated,
             relisted = relisted,
+            held = uploads.heldReasons,
+            undone = uploads.undone,
+            heldBack = heldBack,
+            unreadable = unreadable,
         )
     }
 
@@ -621,6 +716,7 @@ class SyncEngine(
         session: CollectionSession,
         keys: Set<String>,
         conflicted: Set<String>,
+        isCancelled: () -> Boolean,
     ): Restore {
         val wanted = LinkedHashSet<String>(keys.size + conflicted.size)
         wanted += keys
@@ -628,10 +724,13 @@ class SyncEngine(
         if (wanted.isEmpty()) return Restore()
 
         var written = 0
+        var heldBack = 0
+        var unreadable = 0
         var deleted = 0
         val conflicts = ArrayList<String>()
         val answered = HashSet<String>(wanted.size)
         for (batch in wanted.chunked(MULTIGET_BATCH_SIZE)) {
+            if (isCancelled()) throw CancellationException("the run was cancelled")
             ensureAccountRegistered(account)
 
             val fetched = session.multiget(batch.map { session.memberUrl(it) })
@@ -641,7 +740,10 @@ class SyncEngine(
             val whole = fetched.bodies.filterKeys { it in keys }
             if (whole.isNotEmpty()) {
                 val etags = whole.mapValues { (key, body) -> body.etag ?: session.etagOf(key) }
-                written += mapper.upsert(account, collection, whole.mapValues { it.value.text }, etags)
+                val upserted = mapper.upsert(account, collection, whole.mapValues { it.value.text }, etags)
+                written += upserted.written
+                heldBack += upserted.heldBack
+                unreadable += upserted.unreadable
             }
             for ((key, body) in fetched.bodies) {
                 if (key !in conflicted) continue
@@ -665,6 +767,8 @@ class SyncEngine(
             deleted = deleted,
             conflicts = conflicts,
             unanswered = wanted.filterTo(HashSet()) { it !in answered },
+            heldBack = heldBack,
+            unreadable = unreadable,
         )
     }
 
@@ -677,7 +781,26 @@ class SyncEngine(
         val deleted: Int = 0,
         val conflicts: List<String> = emptyList(),
         val unanswered: Set<String> = emptySet(),
+        /** Resources the mapper left alone because their rows hold an unsent edit. */
+        val heldBack: Int = 0,
+        /** Bodies the mapper could not read. */
+        val unreadable: Int = 0,
     )
+
+    /**
+     * This Collection's part of a run that ended after step U and the restore without a listing:
+     * step U's counts, plus what the restore wrote, removed, resolved and did not get.
+     */
+    private fun Uploads.outcomeAfter(collection: DavCollection, restore: Restore): CollectionOutcome =
+        outcome(collection).copy(
+            written = restore.written,
+            deleted = restore.deleted,
+            pending = pendingAfter(this, restore),
+            conflicts = conflicts + restore.conflicts,
+            missing = restore.unanswered.size,
+            heldBack = restore.heldBack,
+            unreadable = restore.unreadable,
+        )
 
     /**
      * §6 step U: every row the phone has changed, sent before anything of the server's is read.
@@ -699,6 +822,7 @@ class SyncEngine(
         collection: DavCollection,
         session: CollectionSession,
         errors: ErrorMapping,
+        isCancelled: () -> Boolean,
     ): Uploads {
         val changes = uploadOrder(mapper.pendingChanges(account, collection))
 
@@ -729,10 +853,13 @@ class SyncEngine(
 
         var uploaded = 0
         var pending = 0
+        var undone = 0
         val conflicts = mutableListOf<String>()
         val held = mutableSetOf<String>()
+        val heldReasons = mutableMapOf<HeldReason, Int>()
 
         for ((index, change) in changes.withIndex()) {
+            if (isCancelled()) throw CancellationException("the run was cancelled")
             ensureAccountRegistered(account)
 
             try {
@@ -774,14 +901,47 @@ class SyncEngine(
                     }
 
                     ChangeKind.CREATE, ChangeKind.UPDATE -> {
-                        val body = mapper.serialize(account, collection, change)
-                        if (body == null) {
+                        val decided = mapper.serialize(account, collection, change)
+                        val body = when (uploadStepFor(decided, change)) {
+                            UploadStep.SEND -> (decided as UploadResult.Send).body
+
                             // No bytes: a stored copy that does not parse, a row the rows do not
                             // represent. The row stays DIRTY and is counted pending — it is never
-                            // uploaded from a partial reading of it.
-                            pending++
-                            change.key?.let { held += it }
-                            continue
+                            // uploaded from a partial reading of it — and the reason is kept, because
+                            // only some of them clear on the next run.
+                            UploadStep.HOLD -> {
+                                pending++
+                                (decided as? UploadResult.Held)?.reason?.let {
+                                    heldReasons[it] = (heldReasons[it] ?: 0) + 1
+                                }
+                                change.key?.let { held += it }
+                                continue
+                            }
+
+                            // A change the mapper will not send at all, such as an edit to a meeting
+                            // someone else organises. It is undone the way a read-only Collection's
+                            // edit is: given up here, and the server's version fetched back onto the
+                            // rows by this run's restore, which finds them clean and without an ETag.
+                            // Neither a conflict, since the server changed nothing, nor a refusal of
+                            // the Collection, which is a different setting the user can change.
+                            //
+                            // A create has no server version to put back, so [uploadStepFor] holds it
+                            // instead: undoing it would strand it, as it would on a read-only Collection.
+                            //
+                            // `sent = true` although nothing went out: [ProviderMapper.serialize] ran
+                            // and marked the rows before it refused, so an edit made since shows as a
+                            // row that is no longer marked and keeps its place, as it does after a 412.
+                            UploadStep.UNDO -> {
+                                if (mapper.revertLocalChange(account, collection, change, sent = true)) {
+                                    undone++
+                                } else {
+                                    // The row moved while this ran: that edit is newer than the
+                                    // refusal, so it stays and is kept out of this run's fetch.
+                                    pending++
+                                    change.key?.let { held += it }
+                                }
+                                continue
+                            }
                         }
 
                         // A change with no key is one the phone created: it is PUT under the name
@@ -856,7 +1016,7 @@ class SyncEngine(
                                 // closes the window where the fetch overwrites an edit made in the
                                 // seconds since. A server with no ETag for it either leaves null,
                                 // which is the path an ETag-less item already takes.
-                                val etag = action.etag ?: session.etagOf(key)
+                                val etag = action.etag ?: optionalEtagOf(session, key)
 
                                 val stored = mapper.markUploaded(
                                     account, collection, change, key, body.uid, etag, body.text,
@@ -900,7 +1060,10 @@ class SyncEngine(
                 }
             } catch (e: AccountVanishedException) {
                 throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                rethrowIfNotTheServers(e, isCancelled)
                 val error = errors.classify(e, session.lastMethod)
 
                 // Retryable: the listing would meet the same wall, so the Collection ends here and
@@ -919,6 +1082,8 @@ class SyncEngine(
                         conflicts = conflicts,
                         held = held,
                         error = error,
+                        heldReasons = heldReasons,
+                        undone = undone,
                     )
 
                 // The server will answer the same way next time, and it answered about this body:
@@ -933,7 +1098,42 @@ class SyncEngine(
             pending = pending,
             conflicts = conflicts,
             held = held,
+            heldReasons = heldReasons,
+            undone = undone,
         )
+    }
+
+    /**
+     * The ETag of a resource the server has just accepted without naming one, or null when it cannot
+     * be had.
+     *
+     * Optional, because the `PUT` already succeeded: the server holds the body, and failing the
+     * Collection here would leave the row dirty and send the same body again next run. A null ETag
+     * costs one download at the next listing and nothing else.
+     */
+    private suspend fun optionalEtagOf(session: CollectionSession, key: String): String? = try {
+        session.etagOf(key)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * Rethrows a failure that is not the server's answer, before a catch classifies it as one.
+     *
+     * Three kinds. A cancel, however it surfaced: once the run is cancelled, a socket that failed is
+     * the cancel showing through it (an `InterruptedIOException`, usually), and an
+     * [InterruptedException] is the thread being stopped. A refusal by the phone's own provider,
+     * wrapped in [LocalStoreException] so the run ends on it instead of blaming the Collection. And
+     * the two wrappers this class throws on purpose, which only pass through.
+     */
+    private fun rethrowIfNotTheServers(e: Exception, isCancelled: () -> Boolean) {
+        if (e is AccountVanishedException || e is LocalStoreException || e is CancellationException) throw e
+        if (isCancelled() || e is InterruptedException) {
+            throw CancellationException("the run was cancelled").apply { initCause(e) }
+        }
+        localStoreFailure(e)?.let { throw LocalStoreException(it) }
     }
 
     /**
@@ -1031,20 +1231,22 @@ class SyncEngine(
     private fun report(
         account: Account,
         outcomes: List<CollectionOutcome>,
-        aborted: Boolean,
+        end: RunEnd,
         error: SyncError?,
-        automatic: Boolean,
+        kind: RunKind,
+        runId: String,
     ) {
         reporter.onSyncFinished(
             AccountSyncReport(
                 account = account,
                 authority = mapper.authority,
-                status = statusOf(outcomes, aborted, error),
+                status = statusOf(outcomes, end, error),
                 collections = outcomes,
-                aborted = aborted,
+                end = end,
                 error = error,
                 finishedAt = clock(),
-                automatic = automatic,
+                kind = kind,
+                runId = runId,
             ),
         )
     }
@@ -1052,10 +1254,10 @@ class SyncEngine(
     /** §5's OK / Partial / Failed rollup, where one broken Collection never masks the others. */
     private fun statusOf(
         outcomes: List<CollectionOutcome>,
-        aborted: Boolean,
+        end: RunEnd,
         error: SyncError?,
     ): AccountSyncStatus = when {
-        aborted || error != null -> AccountSyncStatus.FAILED
+        end is RunEnd.StoppedEarly || end is RunEnd.AccountGone || error != null -> AccountSyncStatus.FAILED
         outcomes.any { it.error?.errorClass?.terminal == true } -> AccountSyncStatus.FAILED
         outcomes.any { it.failed } -> AccountSyncStatus.PARTIAL
         else -> AccountSyncStatus.OK
@@ -1063,14 +1265,11 @@ class SyncEngine(
 
     private fun errorMapping(davAccount: DavAccount, http: DavHttpSession) = ErrorMapping(
         classifier = classifier,
-        certificateOffered = http.certificateOffered,
+        // Asked when a failure is classified, not now: no handshake has happened yet.
+        certificateOffered = { http.certificateOffered },
         certificateConfigured = davAccount.certificate != null,
         lastExchange = { http.lastExchange },
     )
-
-    /** §6: only classes 1, 2, 4 and 5 stop the Account's remaining Collections. */
-    private val CollectionOutcome.abortsAccount: Boolean
-        get() = error?.errorClass?.let { it in ACCOUNT_ABORTING_CLASSES } ?: false
 }
 
 /**
@@ -1080,6 +1279,74 @@ class SyncEngine(
  * completed Collection for data that is about to disappear.
  */
 private class AccountVanishedException(cause: Throwable) : Exception(cause)
+
+/**
+ * The phone's contacts or calendar provider refused an operation: a `RemoteException` from a provider
+ * process that died, an SQL failure, a batch it would not apply.
+ *
+ * Kept apart from the server's failures because it is not one. Classified, it came out as the
+ * transport class — "could not reach the server" — for a server that had answered every request.
+ */
+private class LocalStoreException(cause: Throwable) : Exception(cause)
+
+/** The provider failure in [e]'s cause chain, or null when there is none. */
+private fun localStoreFailure(e: Throwable): Throwable? {
+    var current: Throwable? = e
+    while (current != null) {
+        if (current is android.os.RemoteException ||
+            current is android.database.SQLException ||
+            current is android.content.OperationApplicationException
+        ) return current
+        current = current.cause
+    }
+    return null
+}
+
+/** §6: only classes 1, 2, 4 and 5 stop the Account's remaining Collections. */
+internal val CollectionOutcome.abortsAccount: Boolean
+    get() = error?.errorClass?.let { it in ACCOUNT_ABORTING_CLASSES } ?: false
+
+/**
+ * How a run that visited [outcomes] of its [eligible] Collections ended, when nothing outside a
+ * Collection stopped it.
+ *
+ * An aborting class on a Collection stops the run there, and the Collections after it are the ones
+ * it skipped; the one that failed is not among them, because its own outcome says what happened.
+ */
+internal fun runEndAfter(eligible: Int, outcomes: List<CollectionOutcome>): RunEnd =
+    if (outcomes.any { it.abortsAccount }) {
+        RunEnd.StoppedEarly(StopCause.CREDENTIALS, skippedAfter(eligible, outcomes.size))
+    } else {
+        RunEnd.Finished
+    }
+
+/**
+ * What a run that found no Collection to visit after the walk reports, or null for nothing.
+ *
+ * Only the user asking gets an answer, and only "nothing is turned on" when that is the reason. An
+ * upload-only run never walks, and it got past the pre-flight, so an empty list there means the
+ * selected Collections are all read-only: saying none is turned on would be false. Such a run says
+ * nothing, like the scheduled upload run it otherwise is, and the periodic run is where a read-only
+ * Collection's edits are dealt with.
+ */
+internal fun emptyRunEnd(manual: Boolean, uploadOnly: Boolean): RunEnd? =
+    if (manual && !uploadOnly) RunEnd.NothingSelected else null
+
+/** The Collections of [eligible] a run never reached once it had dealt with [reached] of them. */
+internal fun skippedAfter(eligible: Int, reached: Int): Int = (eligible - reached).coerceAtLeast(0)
+
+/**
+ * What started a run, from the extras the framework passed: MANUAL wins over UPLOAD, because a person
+ * asking is what the run has to answer to, and anything else is the schedule.
+ */
+internal fun runKindOf(extras: Bundle): RunKind = when {
+    extras.getBoolean(ContentResolver.SYNC_EXTRAS_MANUAL, false) -> RunKind.MANUAL
+    extras.getBoolean(ContentResolver.SYNC_EXTRAS_UPLOAD, false) -> RunKind.UPLOAD
+    else -> RunKind.SCHEDULED
+}
+
+/** Eight random hex characters: enough to tell the runs of one log apart, and nothing more. */
+internal fun newRunId(): String = Random.nextInt().toUInt().toString(16).padStart(8, '0')
 
 /**
  * The hrefs whose rows step 6 must not delete.
@@ -1102,6 +1369,13 @@ internal fun keptHrefs(fullListing: Boolean, local: Set<String>, members: Member
     } else {
         (local + members.byKey.keys) - members.removed
     }
+
+/**
+ * [keptHrefs], or null when the listing has not earned the right to delete anything: it was cut
+ * short, by an error or by the server holding members back. Null means step 6 does not run at all.
+ */
+internal fun keptHrefsIfComplete(fullListing: Boolean, local: Set<String>, members: Members): Set<String>? =
+    if (members.completed) keptHrefs(fullListing, local, members) else null
 
 /**
  * What step U did for one Collection.
@@ -1127,6 +1401,10 @@ private class Uploads(
     val held: Set<String> = emptySet(),
     /** The failure that ended step U, when one did. */
     val error: SyncError? = null,
+    /** Why the mapper held changes back, by reason. Each one is also counted in [pending]. */
+    val heldReasons: Map<HeldReason, Int> = emptyMap(),
+    /** Changes the mapper refused, undone so the server's version comes back. */
+    val undone: Int = 0,
 ) {
 
     /** This Collection's part of the run, as step U left it. */
@@ -1138,6 +1416,8 @@ private class Uploads(
             pending = pending,
             refused = refused,
             conflicts = conflicts,
+            held = heldReasons,
+            undone = undone,
         )
 }
 
@@ -1170,6 +1450,31 @@ internal fun uploadOrder(changes: List<LocalChange>): List<LocalChange> = change
  */
 internal fun revertibleOnRefusal(changes: List<LocalChange>): List<LocalChange> =
     changes.filter { it.kind != ChangeKind.CREATE }
+
+/** What step U does with one change, given what the mapper decided for it. */
+internal enum class UploadStep {
+    /** Send the bytes. */
+    SEND,
+
+    /** Keep the change dirty and on the phone, counted pending. */
+    HOLD,
+
+    /** Give the change up, so the run's restore puts the server's version back. */
+    UNDO,
+}
+
+/**
+ * Step U's decision for a change the mapper has answered for.
+ *
+ * A refusal is undone only when the change has a server copy to come back to. A create has none: the
+ * rows are the only copy there is, and clearing their flag would leave a new item on the phone that
+ * no run looks at again. It is held instead, where making it sendable later is all it takes.
+ */
+internal fun uploadStepFor(result: UploadResult, change: LocalChange): UploadStep = when (result) {
+    is UploadResult.Send -> UploadStep.SEND
+    is UploadResult.Held -> UploadStep.HOLD
+    is UploadResult.Refused -> if (change.key != null) UploadStep.UNDO else UploadStep.HOLD
+}
 
 /**
  * The key an accepted create is stored under: the path the server named the item by, or the one it

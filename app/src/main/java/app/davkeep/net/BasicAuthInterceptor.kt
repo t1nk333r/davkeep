@@ -14,7 +14,9 @@ import okhttp3.Response
  */
 class BasicAuthInterceptor(username: String, password: String?) : Interceptor {
 
-    private val authorization: String = Credentials.basic(username, password.orEmpty())
+    // UTF-8, as RFC 7617's `charset="UTF-8"` names and every server this app meets expects. OkHttp's
+    // default is ISO-8859-1, which turns any character outside Latin-1 into "?" before it is encoded.
+    private val authorization: String = Credentials.basic(username, password.orEmpty(), Charsets.UTF_8)
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()

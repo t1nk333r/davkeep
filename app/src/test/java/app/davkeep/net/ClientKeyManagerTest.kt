@@ -89,23 +89,29 @@ class ClientKeyManagerTest {
     }
 
     @Test
-    fun `a certificate is recorded as offered when the alias callback fires, even if it refuses`() {
+    fun `a callback that declines does not count as a certificate sent`() {
         val manager = ClientKeyManager(ALIAS, "https://dav.invalid:443") { identity() }
         assertFalse(manager.certificateOffered)
 
-        // No socket, so no peer: the identity is withheld, but the request did ask, and that is what
-        // the flag answers.
+        // No socket, so no peer: the identity is withheld, and nothing was sent. Counting the
+        // callback alone made "the certificate was sent and still refused" a claim about a request
+        // that carried none.
         assertNull(manager.chooseClientAlias(RSA_KEY_TYPES, null, null))
+        assertNull(manager.chooseEngineClientAlias(RSA_KEY_TYPES, null, null))
 
-        assertTrue(manager.certificateOffered)
+        assertFalse(manager.certificateOffered)
     }
 
     @Test
-    fun `the engine callback records the offer too`() {
+    fun `a certificate handed to the origin's handshake is recorded as sent`() {
         val manager = ClientKeyManager(ALIAS, "https://dav.invalid:443") { identity() }
 
-        assertNull(manager.chooseEngineClientAlias(RSA_KEY_TYPES, null, null))
+        // Another host and a key type the server did not ask for both decline, and neither counts.
+        assertNull(manager.select(RSA_KEY_TYPES, Peer("elsewhere.invalid", 443)))
+        assertNull(manager.select(arrayOf("EC"), PEER))
+        assertFalse(manager.certificateOffered)
 
+        assertEquals(ALIAS, manager.select(RSA_KEY_TYPES, PEER))
         assertTrue(manager.certificateOffered)
     }
 

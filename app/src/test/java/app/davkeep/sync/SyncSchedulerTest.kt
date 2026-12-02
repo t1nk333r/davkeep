@@ -1,5 +1,8 @@
 package app.davkeep.sync
 
+import android.provider.CalendarContract
+import android.provider.ContactsContract
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,10 +19,14 @@ import app.davkeep.core.DavCollection
  */
 class SyncSchedulerTest {
 
-    private fun collection(selected: Boolean, available: Boolean = true) = DavCollection(
+    private fun collection(
+        selected: Boolean,
+        available: Boolean = true,
+        type: CollectionType = CollectionType.CALENDAR,
+    ) = DavCollection(
         id = "a-collection",
         url = "https://dav.invalid/cal/",
-        type = CollectionType.CALENDAR,
+        type = type,
         displayName = "Calendar",
         color = null,
         selected = selected,
@@ -56,5 +63,48 @@ class SyncSchedulerTest {
         // only those syncs exactly as little as one with nothing selected, and the schedule must say
         // the same thing the run's own filter does.
         assertFalse(hasSyncableCollections(listOf(collection(selected = true, available = false))))
+    }
+
+    /**
+     * Scheduling is per authority: an Account that syncs only contacts has no calendar job, which
+     * used to wake the phone every interval to log "nothing to do".
+     */
+    @Test
+    fun `an address book selection schedules contacts and nothing else`() {
+        assertEquals(
+            setOf(ContactsContract.AUTHORITY),
+            syncableAuthorities(
+                listOf(
+                    collection(selected = true, type = CollectionType.ADDRESS_BOOK),
+                    collection(selected = false, type = CollectionType.CALENDAR),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `a calendar selection schedules the calendar and nothing else`() {
+        assertEquals(
+            setOf(CalendarContract.AUTHORITY),
+            syncableAuthorities(
+                listOf(
+                    collection(selected = false, type = CollectionType.ADDRESS_BOOK),
+                    collection(selected = true, type = CollectionType.CALENDAR),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `a selected Collection the server no longer lists schedules neither authority`() {
+        assertEquals(
+            emptySet<String>(),
+            syncableAuthorities(
+                listOf(
+                    collection(selected = true, available = false, type = CollectionType.ADDRESS_BOOK),
+                    collection(selected = true, available = false, type = CollectionType.CALENDAR),
+                ),
+            ),
+        )
     }
 }

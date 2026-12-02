@@ -29,6 +29,7 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputLayout
 import java.util.concurrent.Executors
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import app.davkeep.R
 import app.davkeep.core.ACCOUNT_TYPE
@@ -38,16 +39,23 @@ import app.davkeep.core.CertificateImportResult
 import app.davkeep.core.ClientCertificateInfo
 import app.davkeep.core.ClientCertificateSource
 import app.davkeep.core.ClientCertificateStore
+import app.davkeep.core.CollectionUpdate
 import app.davkeep.core.CredentialsUnreadableException
-import app.davkeep.error.ErrorSummary
 import app.davkeep.core.DavAccount
-import app.davkeep.core.DavHeader
+import app.davkeep.core.ErrorClass
+import app.davkeep.core.FileTooLargeException
 import app.davkeep.core.readBounded
+import app.davkeep.error.ErrorSummary
 import app.davkeep.error.credentialsUnreadable
+import app.davkeep.net.CrossOriginRequestRefused
+import app.davkeep.net.firstIllegalHeaderChar
+import app.davkeep.net.firstIllegalHeaderNameChar
+import app.davkeep.net.loggableUrl
+import app.davkeep.sync.SyncPreferences
 import app.davkeep.sync.SyncScheduler
 
 /**
- * The label of an Account that already exists, to fill its configuration in again.
+ * The label of an Account that already exists, to edit it or fill its configuration in again.
  *
  * A label rather than the whole record: the record is read from the store, and passing one through
  * an Intent would be passing a copy that can disagree with it.
@@ -55,8 +63,8 @@ import app.davkeep.sync.SyncScheduler
 internal const val EXTRA_RECONFIGURE: String = "app.davkeep.reconfigure"
 
 /**
- * Creating one Account: its base URL, the headers and client certificate that authenticate it,
- * and an optional username and password.
+ * Creating or editing one Account: its base URL, the headers and client certificate that
+ * authenticate it, and an optional username and password.
  *
  * Only the base URL is required. Nothing here refuses a save for want of a credential, because an
  * unauthenticated server is a real configuration and a form rule would reject it; what the server
@@ -66,15 +74,23 @@ internal const val EXTRA_RECONFIGURE: String = "app.davkeep.reconfigure"
  * a `.p12` file this app holds itself. They fail differently — the alias stops resolving after a
  * device restore, an imported archive travels inside the Account's own encrypted export — so the
  * screen keeps them apart and names the one an Account has.
+ *
+ * Editing an Account fills the form from its record, which holds no secrets: the address, the
+ * username, the certificate source and the Header names. A Header value or a password is never shown
+ * again; an empty field keeps the stored one, and typing replaces it.
  */
 class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
 
     private lateinit var urlInput: EditText
+    private lateinit var urlBox: TextInputLayout
     private lateinit var labelInput: EditText
     private lateinit var labelNote: TextView
 
     /** The note under the URL, which only ever says one thing: this address is not encrypted. */
     private lateinit var urlNote: TextView
+
+    /** Why the address is locked, or where a username and password typed into it went. */
+    private lateinit var urlInfo: TextView
 
     /** The note's own colour, put back when the label stops colliding with an account. */
     private var labelNoteColor: Int = 0
@@ -95,9 +111,11 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
     private lateinit var saveButton: Button
     private lateinit var saveProgress: TextView
     private lateinit var probeCard: LinearLayout
+    private lateinit var probeSaved: TextView
     private lateinit var probeSummary: TextView
     private lateinit var probeDetails: TextView
     private lateinit var probeToggle: Button
+    private lateinit var useAddressButton: Button
 
     /** Colors to return to: only the certificate section is ever recoloured, and only to warn. */
     private var certStatusColor = 0
@@ -120,6 +138,32 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
     /** The last label this screen derived from the URL, so a typed label is never overwritten. */
     private var derivedLabel: String? = null
     private var stored = false
+
+    /**
+     * Whether the address is fixed: a connected Account being edited. Its address is what its synced
+     * rows came from, and pointing it elsewhere would mix two servers' data in one Account.
+     */
+    private var urlLocked = false
+
+    /**
+     * The names of the Headers the Account already has a value for, in their stored order, so that
+     * a position in it is a [HeaderRowInput.storedIndex]. An empty field keeps a stored value only
+     * when [storedPositions] finds it one; any other empty field would save a Header with nothing
+     * in it.
+     */
+    private val savedHeaderNames = ArrayList<String>()
+
+    /** Where the server moved this address to, while "Use this address" is on offer. */
+    private var movedTo: String? = null
+
+    /**
+     * Whether the stored record has been put into the form of an Account being edited. Kept across
+     * a rotation, so a screen recreated before the record arrived reads it again.
+     */
+    private var prefilled = false
+
+    /** Whether the stored record is still being read. Save waits for it. */
+    private var prefillPending = false
 
     /**
      * Whether anything on this screen has reported a problem worth reading.
@@ -147,11 +191,13 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
         UiSyncWiring.install(this)
 
         urlInput = findViewById(R.id.url_input)
+        urlBox = findViewById(R.id.url_input_box)
         labelInput = findViewById(R.id.label_input)
         labelNote = findViewById(R.id.label_note)
         labelNoteColor = labelNote.currentTextColor
         urlNote = findViewById(R.id.url_note)
         urlNote.setText(R.string.url_cleartext)
+        urlInfo = findViewById(R.id.url_info)
         headerRows = findViewById(R.id.header_rows)
         certStatusView = findViewById(R.id.cert_status)
         certDetailsView = findViewById(R.id.cert_details)
@@ -160,9 +206,11 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
         saveButton = findViewById(R.id.save_account)
         saveProgress = findViewById(R.id.save_progress)
         probeCard = findViewById(R.id.probe_card)
+        probeSaved = findViewById(R.id.probe_saved)
         probeSummary = findViewById(R.id.probe_summary)
         probeDetails = findViewById(R.id.probe_details)
         probeToggle = findViewById(R.id.probe_details_toggle)
+        useAddressButton = findViewById(R.id.probe_use_address)
         certStatusColor = certStatusView.currentTextColor
         certDetailsColor = certDetailsView.currentTextColor
 
@@ -177,7 +225,7 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
         // the authenticator the account was cancelled.
         setSupportActionBar(findViewById(R.id.setup_toolbar))
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
-        supportActionBar?.setTitle(R.string.title_add_account)
+        supportActionBar?.setTitle(R.string.add_account)
         findViewById<MaterialToolbar>(R.id.setup_toolbar).setNavigationOnClickListener {
             onBackPressedDispatcher.onBackPressed()
         }
@@ -200,6 +248,7 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
         passwordInput.doAfterTextChanged { text -> if (!text.isNullOrEmpty()) passwordCleared = false }
         saveButton.setOnClickListener { save() }
         probeToggle.setOnClickListener { toggleDetails() }
+        useAddressButton.setOnClickListener { useMovedAddress() }
         findViewById<Button>(R.id.probe_copy).setOnClickListener {
             copyToClipboard(this, getString(R.string.clip_label), detailsText.ifEmpty { probeSummary.text.toString() })
         }
@@ -237,22 +286,125 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
                 }
             }
         }
-        // An Account that already exists, being configured again. The label is its identity and is
-        // not changed here, and treating it as stored is what makes the save an update rather than
-        // a registration — AccountStore.save, not AccountStore.create.
-        intent.getStringExtra(EXTRA_RECONFIGURE)?.let { existing ->
+        // An Account that already exists, being edited or configured again. The label is its
+        // identity and is not changed here, and treating it as stored is what makes the save an
+        // update rather than a registration — AccountStore.save, not AccountStore.create.
+        val existing = intent.getStringExtra(EXTRA_RECONFIGURE)
+        if (existing != null) {
             stored = true
             labelInput.setText(existing)
             findViewById<TextInputLayout>(R.id.label_input_box).isEnabled = false
             updateLabelNote()
-            supportActionBar?.setTitle(R.string.title_configure_account)
+            supportActionBar?.setTitle(R.string.edit_account)
+            // A rotation restores the form as the user left it, so the record is read only until it
+            // has been applied: reading it again would put back what the user had changed. A
+            // rotation before the first read landed restored an empty form, though, and that must
+            // read the record again, or Save would write the empty form over it.
+            if (savedInstanceState?.getBoolean(KEY_PREFILLED) != true) prefill(existing)
         }
         restoreForm(savedInstanceState)
+        // After a rotation the record is not read again, and the lock says which kind of Account
+        // this is: only a connected one has an address to lock.
+        if (existing != null && savedInstanceState != null && prefilled) {
+            supportActionBar?.setTitle(if (urlLocked) R.string.edit_account else R.string.title_set_up_account)
+        }
         // Never hide something already filled in: a rotation restores the header rows and the chosen
         // certificate, and folding them away would look like losing them.
         if (advancedOpen || headerRows.childCount > 0 || certificate != null || usernameInput.text.isNotEmpty()) {
             applyAdvanced(true)
         }
+    }
+
+    /**
+     * Fills the form from the stored record, which reads no Credentials: the address, the username,
+     * the certificate source and the Header names, each Header with an empty value that keeps the
+     * stored one. Read on the executor, because the record lives in AccountManager.
+     */
+    private fun prefill(label: String) {
+        // Save waits for the record: a save before it lands would write a form that holds none of
+        // the record's Headers or certificate, and the store's save is total.
+        prefillPending = true
+        saveButton.isEnabled = false
+        executor.execute {
+            val record = try {
+                UiDependencies.accountStore(this).list().firstOrNull { it.label == label }
+            } catch (e: Exception) {
+                null
+            }
+            main.post {
+                if (!isActive()) return@post
+                prefillPending = false
+                saveButton.isEnabled = true
+                if (record == null) return@post
+                prefilled = true
+                applyRecord(record)
+            }
+        }
+    }
+
+    private fun applyRecord(record: DavAccount) {
+        val connected = record.baseUrl.isNotEmpty()
+        supportActionBar?.setTitle(if (connected) R.string.edit_account else R.string.title_set_up_account)
+        record.username?.let { usernameInput.setText(it) }
+        if (connected) {
+            // An older build stored the address as typed, password included. It is moved into the
+            // fields here rather than shown, and the next Save stores the address without it. When
+            // the record has a username of its own, the stored Credentials are the ones in use and
+            // the address's copy is dropped.
+            val parsed = record.baseUrl.toHttpUrlOrNull()
+            val move = parsed?.let { moveUserInfo(it, record.username.orEmpty(), "") }
+            if (move != null && move.moved) {
+                urlInput.setText(move.url.toString())
+                if (record.username.isNullOrEmpty()) {
+                    usernameInput.setText(move.username)
+                    passwordInput.setText(move.password)
+                }
+                applyAdvanced(true)
+            } else {
+                urlInput.setText(record.baseUrl)
+            }
+            lockUrl()
+            if (move != null && move.moved && record.username.isNullOrEmpty()) {
+                showUrlInfo(getString(R.string.url_moved_note))
+            }
+        }
+        certificate = record.certificate
+        importedInfo = null
+        if (record.certificate is ClientCertificateSource.Imported) readImportedInfo()
+        refreshCertificateView()
+        // A rotation before the record landed restored the rows typed in the meantime, by name
+        // only. An empty one under a name the record has is the row the record puts back here, and
+        // kept as well it would be a second Header of that name with no value of its own.
+        val recordNames = record.headers.mapTo(HashSet()) { it.name }
+        for (index in headerRows.childCount - 1 downTo 0) {
+            val row = headerRows.getChildAt(index)
+            val name = row.findViewById<EditText>(R.id.header_name).text.toString().trim()
+            val value = row.findViewById<EditText>(R.id.header_value).text.toString().trim()
+            if (value.isEmpty() && name in recordNames) headerRows.removeViewAt(index)
+        }
+        savedHeaderNames.clear()
+        record.headers.forEachIndexed { index, header ->
+            savedHeaderNames += header.name
+            addHeaderRow(header.name, "", saved = true, storedIndex = index)
+        }
+        if (record.headers.isNotEmpty() || record.certificate != null || !record.username.isNullOrEmpty()) {
+            applyAdvanced(true)
+        }
+    }
+
+    /**
+     * Greys the address out and says why. The box is what greys out: a TextInputLayout left enabled
+     * keeps drawing an active outline around a field nobody can type into.
+     */
+    private fun lockUrl() {
+        urlLocked = true
+        urlBox.isEnabled = false
+        showUrlInfo(getString(R.string.url_locked_note))
+    }
+
+    private fun showUrlInfo(text: String?) {
+        urlInfo.text = text.orEmpty()
+        urlInfo.visibility = if (text == null) View.GONE else View.VISIBLE
     }
 
     /**
@@ -272,10 +424,12 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
      * the header rows and the chosen certificate with them.
      *
      * Header *values*, the password and a picked file's passphrase are deliberately absent: the
-     * instance state is not where secrets belong, and the two fields that hold them switch the
+     * instance state is not where secrets belong, and the fields that hold them switch the
      * platform's own view-state saving off for the same reason. After a rotation they are retyped,
-     * and the seeded row names are still there to retype into — the certificate *source* is kept,
-     * because losing it would make the next save delete an identity that is still working.
+     * and the row names are still there to retype into — the certificate *source* is kept,
+     * because losing it would make the next save delete an identity that is still working. A
+     * picked file waiting to import is dropped, and the source it would have replaced is the one
+     * kept, which is why [holdForImport] leaves the source alone.
      */
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -292,16 +446,28 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
         )
         outState.putString(KEY_CERT_ALIAS, (certificate as? ClientCertificateSource.KeyChainAlias)?.alias)
         outState.putBoolean(KEY_STORED, stored)
+        outState.putBoolean(KEY_URL_LOCKED, urlLocked)
         outState.putBoolean(KEY_PASSWORD_CLEARED, passwordCleared)
         outState.putBoolean(KEY_ADVANCED_OPEN, advancedOpen)
-        outState.putString(KEY_SUMMARY, probeSummary.text?.toString())
+        outState.putString(KEY_URL_INFO, urlInfo.text?.toString()?.takeIf { urlInfo.visibility == View.VISIBLE })
+        outState.putString(KEY_SUMMARY, probeSummary.text?.toString()?.takeIf { probeCard.visibility == View.VISIBLE })
+        outState.putBoolean(KEY_SAVED_VISIBLE, probeSaved.visibility == View.VISIBLE)
         outState.putString(KEY_DETAILS, detailsText)
         outState.putBoolean(KEY_DETAILS_VISIBLE, probeDetails.visibility == View.VISIBLE)
+        outState.putString(KEY_MOVED_TO, movedTo)
+        outState.putStringArrayList(KEY_SAVED_HEADERS, ArrayList(savedHeaderNames))
+        outState.putBoolean(KEY_PREFILLED, prefilled)
         val names = ArrayList<String>(headerRows.childCount)
+        // Each row's position in the stored record, -1 for none: two rows that share a name are
+        // told apart by it. See [HeaderRowInput.storedIndex].
+        val storedIndices = IntArray(headerRows.childCount)
         for (index in 0 until headerRows.childCount) {
-            names += headerRows.getChildAt(index).findViewById<EditText>(R.id.header_name).text.toString()
+            val row = headerRows.getChildAt(index)
+            names += row.findViewById<EditText>(R.id.header_name).text.toString()
+            storedIndices[index] = row.tag as? Int ?: -1
         }
         outState.putStringArrayList(KEY_HEADER_NAMES, names)
+        outState.putIntArray(KEY_HEADER_STORED_INDICES, storedIndices)
     }
 
     private fun restoreForm(state: Bundle?) {
@@ -323,7 +489,16 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
             }
         }
         refreshCertificateView()
-        state.getStringArrayList(KEY_HEADER_NAMES)?.forEach { name -> addHeaderRow(name, "") }
+        state.getStringArrayList(KEY_SAVED_HEADERS)?.let {
+            savedHeaderNames.clear()
+            savedHeaderNames += it
+        }
+        prefilled = state.getBoolean(KEY_PREFILLED)
+        val storedIndices = state.getIntArray(KEY_HEADER_STORED_INDICES)
+        state.getStringArrayList(KEY_HEADER_NAMES)?.forEachIndexed { index, name ->
+            val storedIndex = storedIndices?.getOrNull(index)?.takeIf { it >= 0 }
+            addHeaderRow(name, "", saved = name in savedHeaderNames, storedIndex = storedIndex)
+        }
         passwordCleared = state.getBoolean(KEY_PASSWORD_CLEARED)
         if (state.getBoolean(KEY_STORED)) {
             stored = true
@@ -332,16 +507,24 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
             findViewById<TextInputLayout>(R.id.label_input_box).isEnabled = false
             updateLabelNote()
         }
+        if (state.getBoolean(KEY_URL_LOCKED)) {
+            urlLocked = true
+            urlBox.isEnabled = false
+        }
+        showUrlInfo(state.getString(KEY_URL_INFO))
         detailsText = state.getString(KEY_DETAILS).orEmpty()
         probeDetails.text = detailsText
         state.getString(KEY_SUMMARY)?.let {
             probeCard.visibility = View.VISIBLE
             probeSummary.text = it
         }
+        probeSaved.visibility = if (state.getBoolean(KEY_SAVED_VISIBLE)) View.VISIBLE else View.GONE
         if (state.getBoolean(KEY_DETAILS_VISIBLE)) {
             probeDetails.visibility = View.VISIBLE
             probeToggle.setText(R.string.details_hide)
         }
+        movedTo = state.getString(KEY_MOVED_TO)
+        useAddressButton.visibility = if (movedTo == null) View.GONE else View.VISIBLE
     }
 
     override fun onDestroy() {
@@ -355,19 +538,26 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
 
     /** The KeyChain's answer is the alias; the key itself never enters this process. */
     private fun chooseCertificate() {
-        val host = urlInput.text.toString().trim().toHttpUrlOrNull()?.host
+        val host = normalizeBaseUrl(urlInput.text.toString())?.host
         val current = (certificate as? ClientCertificateSource.KeyChainAlias)?.alias
         KeyChain.choosePrivateKeyAlias(this, this, null, null, host, -1, current)
     }
 
+    /**
+     * The KeyChain calls back on a thread of its own, and everything this touches is the screen's:
+     * the held archive, the certificate source and the views that describe them.
+     */
     override fun alias(alias: String?) {
-        // A null alias means the chooser was dismissed, which is not a request to forget the alias.
-        if (alias == null) return
-        // One identity, not two: choosing an alias abandons a picked file.
-        discardPendingImport()
-        certificate = ClientCertificateSource.KeyChainAlias(alias)
-        importedInfo = null
-        refreshCertificateView()
+        runOnUiThread {
+            if (!isActive()) return@runOnUiThread
+            // A null alias means the chooser was dismissed, which is not a request to forget the alias.
+            if (alias == null) return@runOnUiThread
+            // One identity, not two: choosing an alias abandons a picked file.
+            discardPendingImport()
+            certificate = ClientCertificateSource.KeyChainAlias(alias)
+            importedInfo = null
+            refreshCertificateView()
+        }
     }
 
     /**
@@ -387,12 +577,13 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
             val archive = try {
                 contentResolver.openInputStream(uri)?.use { readBounded(it) }
                     ?: throw IllegalStateException("the picked file could not be opened")
-            } catch (e: Exception) {
-                // The message, when there is one: readBounded explains that a file was too large,
-                // and reporting the class instead would hide the only useful part.
-                val reason = e.message ?: e.javaClass.simpleName
-                val message = getString(R.string.certificate_unreadable, reason)
+            } catch (e: FileTooLargeException) {
+                // A file this large is not a certificate, and saying so is more use than "unreadable".
+                val message = getString(R.string.certificate_too_large, e.maxMegabytes)
                 main.post { if (isActive()) showCertificateFailure(message) }
+                return@execute
+            } catch (e: Exception) {
+                main.post { if (isActive()) showCertificateFailure(getString(R.string.certificate_unreadable_plain)) }
                 return@execute
             }
             main.post {
@@ -454,9 +645,12 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
             held.passphrase.fill('\u0000')
         }
         pendingImport = PendingImport(archive, passphrase)
-        // The two sources are alternatives: a picked file replaces a KeyChain alias.
-        certificate = null
-        importedInfo = null
+        // The two sources are alternatives, and a picked file replaces the current source only
+        // once it has imported (see [installCertificate]). Until then [certificate] keeps naming
+        // the source in force. Nulling it here would put "no certificate" into the instance state,
+        // and a rotation, which drops the file, would make the next Save delete a working identity.
+        // The section already describes the waiting file, because [refreshCertificateView] puts it
+        // first, and [importedInfo] still describes the source in force for when the file goes.
         refreshCertificateView()
     }
 
@@ -480,8 +674,8 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
             val info = try {
                 UiDependencies.clientCertificateStore(this).info(Account(label, ACCOUNT_TYPE))
             } catch (e: Exception) {
-                // An archive that cannot be read by its own app is reported, not crashed on: the
-                // store deletes what it cannot parse, and the user is told to import the file again.
+                // An archive that cannot be read by its own app is reported, not crashed on, and the
+                // user is told to import the file again.
                 null
             }
             main.post {
@@ -548,17 +742,29 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
      * Whatever the outcome, the screen ends up holding the identity the Account holds — [prior] when
      * nothing was imported. A screen that forgot an identity it still had would delete it on the
      * next save, which is the one way a mistyped passphrase could cost a working certificate.
+     * [priorInfo] is what an imported [prior] says about itself, read on the executor, so the section
+     * describes it rather than calling it missing.
      */
-    private fun reportImport(result: CertificateImportResult?, prior: ClientCertificateSource?) {
+    private fun reportImport(
+        result: CertificateImportResult?,
+        prior: ClientCertificateSource?,
+        priorInfo: ClientCertificateInfo?,
+    ) {
         certificate = if (result is CertificateImportResult.Success) {
             ClientCertificateSource.Imported
         } else {
             prior
         }
-        importedInfo = (result as? CertificateImportResult.Success)?.info
+        importedInfo = if (result is CertificateImportResult.Success) result.info else priorInfo
         // Only a wrong passphrase leaves the file worth keeping: every other outcome either used it
         // or proved it is not one this app can use, so the held archive goes with it.
-        if (result !is CertificateImportResult.WrongPassphrase) discardPendingImport()
+        // The passphrase is dropped either way: the import used a copy of it, and a retype brings a
+        // new one.
+        if (result !is CertificateImportResult.WrongPassphrase) {
+            discardPendingImport()
+        } else {
+            pendingImport?.passphrase?.fill('\u0000')
+        }
         when (result) {
             // Nothing was imported and the reason has already been reported where it happened.
             null -> refreshCertificateView()
@@ -636,11 +842,22 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
 
     // ------------------------------------------------------------ headers
 
-    private fun addHeaderRow(name: String, value: String): EditText {
+    /**
+     * Adds one Header row. A [saved] row is one whose name already has a value stored: its field
+     * stays empty, because a value is never shown again, and says so under it.
+     */
+    private fun addHeaderRow(name: String, value: String, saved: Boolean = false, storedIndex: Int? = null): EditText {
         val row = LayoutInflater.from(this).inflate(R.layout.row_header, headerRows, false)
+        // Where the stored record keeps this row's value: see [HeaderRowInput.storedIndex].
+        row.tag = storedIndex
         row.findViewById<EditText>(R.id.header_name).setText(name)
         val valueView = row.findViewById<EditText>(R.id.header_value)
         valueView.setText(value)
+        valueView.doAfterTextChanged { valueView.fieldError(null) }
+        if (saved) {
+            row.findViewById<TextInputLayout>(R.id.header_value_box).helperText =
+                getString(R.string.header_value_saved_hint)
+        }
         row.findViewById<View>(R.id.header_remove).setOnClickListener { headerRows.removeView(row) }
         headerRows.addView(row)
         return valueView
@@ -668,23 +885,81 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
     }
 
     /**
-     * Blank names are dropped; a row with a name and no value is a legal, if useless, header on a
-     * first save, and on a later one it keeps the value already stored for that name.
+     * Refuses a Header that cannot be saved as it is, on the field that holds it, and opens the
+     * section so the field can be seen.
+     *
+     * A named Header with no value is refused unless the row keeps a stored value, its own or one of
+     * its name that no other row keeps (see [storedPositions]), because a Header sent with nothing
+     * in it is never what was meant. A value with a character
+     * HTTP cannot carry — a pasted line break, a typographic quote — is refused with the Header's
+     * name and the position, never the value: the value is a live credential, and the message can
+     * be read over a shoulder.
+     *
+     * @return whether every row can be saved.
      */
-    private fun readHeaders(carryOver: List<DavHeader>): List<DavHeader> {
-        val kept = carryOver.associate { it.name to it.value }
-        val headers = ArrayList<DavHeader>(headerRows.childCount)
+    private fun validateHeaders(): Boolean {
+        val inputs = (0 until headerRows.childCount).map { index ->
+            val row = headerRows.getChildAt(index)
+            HeaderRowInput(
+                row.findViewById<EditText>(R.id.header_name).text.toString(),
+                row.findViewById<EditText>(R.id.header_value).text.toString(),
+                row.tag as? Int,
+            )
+        }
+        val positions = storedPositions(inputs, savedHeaderNames)
+        for (index in 0 until headerRows.childCount) {
+            val row = headerRows.getChildAt(index)
+            val nameView = row.findViewById<EditText>(R.id.header_name)
+            val name = nameView.text.toString().trim()
+            if (name.isEmpty()) continue
+            // Before the value: OkHttp throws on such a name, and the message names the position
+            // only, because a field that fails here may hold a pasted "Name: value" line.
+            val badName = firstIllegalHeaderNameChar(name)
+            if (badName != null) {
+                applyAdvanced(true)
+                nameView.fieldError(getString(R.string.header_name_illegal, badName + 1))
+                nameView.requestFocus()
+                return false
+            }
+            val valueView = row.findViewById<EditText>(R.id.header_value)
+            val value = valueView.text.toString().trim()
+            if (value.isEmpty()) {
+                if (positions[index] != null) continue
+                applyAdvanced(true)
+                valueView.fieldError(getString(R.string.header_value_required, name))
+                valueView.requestFocus()
+                return false
+            }
+            val illegal = firstIllegalHeaderChar(value)
+            if (illegal != null) {
+                applyAdvanced(true)
+                valueView.fieldError(getString(R.string.header_value_illegal, name, illegal + 1))
+                valueView.requestFocus()
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * The Header rows as they are now, with the view each came from. Read on the main thread when
+     * Save is tapped: the rows stay editable while the save runs, and the executor must never walk
+     * a view hierarchy the user is changing. Rows with a blank name are left out, so the list lines
+     * up one to one with the Headers [headersToSave] writes.
+     */
+    private fun snapshotHeaderRows(): List<Pair<View, HeaderRowInput>> {
+        val rows = ArrayList<Pair<View, HeaderRowInput>>(headerRows.childCount)
         for (index in 0 until headerRows.childCount) {
             val row = headerRows.getChildAt(index)
             val name = row.findViewById<EditText>(R.id.header_name).text.toString().trim()
             if (name.isEmpty()) continue
-            val typed = row.findViewById<EditText>(R.id.header_value).text.toString()
-            headers += DavHeader(name, if (typed.isNotEmpty()) typed else kept[name].orEmpty())
+            val value = row.findViewById<EditText>(R.id.header_value).text.toString().trim()
+            rows += row to HeaderRowInput(name, value, row.tag as? Int)
         }
-        return headers
+        return rows
     }
 
-    // ------------------------------------------------------------ label
+    // ------------------------------------------------------------ address and label
 
     /**
      * The note under the URL, which says the one thing about a scheme the field cannot: `http://`
@@ -694,8 +969,24 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
      * the field already accepts both schemes; what was missing was saying which one this is.
      */
     private fun updateUrlNote() {
-        val cleartext = urlInput.text.toString().trim().toHttpUrlOrNull()?.scheme == "http"
+        val cleartext = normalizeBaseUrl(urlInput.text.toString())?.scheme == "http"
         urlNote.visibility = if (cleartext) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * Takes a username and password out of the typed address and puts them in their own fields, and
+     * answers with the address as it will be stored. Null when the text is not an address.
+     */
+    private fun takeUserInfo(): HttpUrl? {
+        val parsed = normalizeBaseUrl(urlInput.text.toString()) ?: return null
+        val move = moveUserInfo(parsed, usernameInput.text.toString(), passwordInput.text.toString())
+        if (!move.moved) return parsed
+        urlInput.setText(move.url.toString())
+        usernameInput.setText(move.username)
+        passwordInput.setText(move.password)
+        applyAdvanced(true)
+        showUrlInfo(getString(R.string.url_moved_note))
+        return move.url
     }
 
     /**
@@ -724,7 +1015,8 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
     }
 
     private fun defaultLabelFromUrl() {
-        val host = urlInput.text.toString().trim().toHttpUrlOrNull()?.host ?: return
+        if (urlLocked) return
+        val host = takeUserInfo()?.host ?: return
         val current = labelInput.text.toString().trim()
         if (current.isEmpty() || current == derivedLabel) {
             labelInput.setText(host)
@@ -740,17 +1032,24 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
      * account exists, an empty field means "keep what is stored", deleting a row removes its header,
      * and "Clear password" is the one explicit way to remove a password. The first save takes
      * everything verbatim, because there is nothing yet to keep.
+     *
+     * The Collections are never on this screen, so every save carries the stored ones over: a save
+     * that built the record from the form alone would clear the selection.
      */
     private fun save() {
+        // The record of an Account being edited is not in the form yet. Saving now would write the
+        // form without its Headers or certificate. See [prefill].
+        if (prefillPending) return
         if (urlInput.text.toString().isBlank()) {
             urlInput.fieldError(getString(R.string.error_url_required))
             return
         }
-        val parsed = urlInput.text.toString().trim().toHttpUrlOrNull()
+        val parsed = takeUserInfo()
         if (parsed == null) {
             urlInput.fieldError(getString(R.string.error_url_scheme))
             return
         }
+        if (!validateHeaders()) return
         urlInput.setText(parsed.toString())
         val label = labelInput.text.toString().trim().ifEmpty { parsed.host }
         labelInput.setText(label)
@@ -758,11 +1057,25 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
         val typedUsername = usernameInput.text.toString().trim().ifEmpty { null }
         // The stored secrets are needed only to fill what the screen cannot show.
         val keepStoredPassword = !passwordCleared && typedPassword.isEmpty()
-        val needsStoredSecrets = stored && (keepStoredPassword || hasEmptyHeaderValue())
+        // Everything the executor needs from the screen is read here, on the main thread: the rows
+        // and the certificate stay live while the save runs.
+        val headerSnapshot = snapshotHeaderRows()
+        val headerInputs = headerSnapshot.map { it.second }
+        val formCertificate = certificate
+        // The executor imports from its own copy, which it wipes. The screen's copy stays the
+        // screen's: onDestroy can wipe it while the import is still reading, and a wrong passphrase
+        // is retyped against the archive the screen still holds.
+        val importCopy = pendingImport?.let { PendingImport(it.archive.copyOf(), it.passphrase.copyOf()) }
+        val needsStoredSecrets = stored && (keepStoredPassword || headerInputs.any { it.value.isEmpty() })
+        // Only a new Account is offered a moved address: an existing one's address is locked, or
+        // was registered by this session and is the one the user typed.
+        val newAccount = !stored
         // The flag gates whether *this* save closes the screen, so it starts clean. Carried over, a
         // failure the user has since fixed would keep the screen open after a save that reported
         // nothing — the opposite of what the flag is for.
         reportedProblem = false
+        movedTo = null
+        useAddressButton.visibility = View.GONE
         setBusy(true)
         executor.execute {
             val store = UiDependencies.accountStore(this)
@@ -774,26 +1087,37 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
                 } catch (e: CredentialsUnreadableException) {
                     // Writing blanks is worse than refusing: this is exactly §5 class 5.
                     val error = credentialsUnreadable(e)
-                    main.post { if (isActive()) reportFailure(error.summary, errorDetails(this, error)) }
+                    importCopy?.wipe()
+                    main.post { if (isActive()) reportFailure(error.summary, errorDetails(this, error), saved = false) }
                     return@execute
                 }
             } else {
                 null
             }
-            // The record as it stands, for the one decision that has to compare against it: an
-            // identity that is replaced or dropped has to be dealt with at the store too.
-            val prior = store.list().firstOrNull { it.label == label }?.certificate
+            // The record as it stands: its certificate, for the one decision that has to compare
+            // against it, and its Collections, which this screen never shows and must not clear.
+            val record = try {
+                store.list().firstOrNull { it.label == label }
+            } catch (e: Exception) {
+                // Saving without the stored Collections would clear the selection, so nothing is.
+                importCopy?.wipe()
+                val message = getString(R.string.save_failed_plain)
+                main.post { if (isActive()) reportFailure(message, message, saved = false) }
+                return@execute
+            }
+            val prior = record?.certificate
             var davAccount = DavAccount(
                 label = label,
                 baseUrl = parsed.toString(),
-                headers = readHeaders(storedSecrets?.headers.orEmpty()),
-                certificate = certificate,
+                headers = headersToSave(headerInputs, storedSecrets?.headers.orEmpty()),
+                certificate = formCertificate,
                 username = typedUsername,
                 password = when {
                     typedPassword.isNotEmpty() -> typedPassword
                     passwordCleared -> null
                     else -> storedSecrets?.password
                 },
+                collections = record?.collections.orEmpty(),
             )
             try {
                 // The first save is the one that can collide: a label already on the device belongs
@@ -802,29 +1126,89 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
                 // Later saves are of an account this session registered, and update it.
                 if (stored) store.save(davAccount) else store.create(davAccount)
             } catch (e: AccountExistsException) {
+                importCopy?.wipe()
                 main.post { if (isActive()) showAccountExists(e.label) }
                 return@execute
             } catch (e: Exception) {
-                val message = getString(R.string.save_failed, e.javaClass.simpleName)
-                main.post { if (isActive()) reportFailure(message, message) }
+                importCopy?.wipe()
+                val message = getString(R.string.save_failed_plain)
+                main.post { if (isActive()) reportFailure(message, message, saved = false) }
                 return@execute
             }
-            davAccount = installCertificate(store, certificates, account, davAccount, prior)
+            davAccount = installCertificate(store, certificates, account, davAccount, prior, importCopy)
             // §8: a new Account is scheduled from here, and a new Account that arrives with nothing
             // selected is left unscheduled — a periodic job with nothing to sync is a wakeup for a
             // question nobody asked, and selecting a Collection is what enables the schedule.
             SyncScheduler.applySelection(this, account, davAccount.collections)
-            main.post { if (isActive()) onStored(davAccount) }
-            // The check is a report, not a condition: the account is already saved either way.
-            val outcome = DavProbe.propfind(
+            val savedNames = davAccount.headers.map { it.name }
+            val savedRows = headerSnapshot.map { it.first }
+            main.post { if (isActive()) onStored(davAccount, savedNames, savedRows) }
+            // The check is a report, not a condition: the account is already saved either way. It
+            // follows redirects that stay on the Account's own origin, so a server that moved its
+            // DAV root can be told apart from one that turned the request away.
+            val attempt = DavProbe.propfindFollowingRedirects(
                 factory = UiDependencies.httpClientFactory(this),
                 classifier = UiDependencies.errorClassifier(),
                 davAccount = davAccount,
                 url = davAccount.baseUrl,
+                depth = 0,
+                body = CHECK_BODY,
                 variant = getString(R.string.diagnose_variant_with_credentials),
             )
-            main.post { if (isActive()) finishOrShow(outcome) }
+            val clean = attempt.outcome.error.summary == ErrorSummary.NO_ERROR
+            if (clean && attempt.hops.isNotEmpty() && attempt.url != davAccount.baseUrl && newAccount) {
+                main.post { if (isActive()) offerMovedAddress(attempt) }
+                return@execute
+            }
+            if (!clean) {
+                main.post { if (isActive()) showOutcome(attempt) }
+                return@execute
+            }
+            discoverAfterSave(store, account, davAccount)
         }
+    }
+
+    /**
+     * §8's walk, run once the server has answered, so the screen can close with what the Account now
+     * has rather than with an Account that shows no Collections until someone taps Check
+     * collections. New Collections arrive unselected; choosing them is the user's.
+     *
+     * Runs on the executor, after the check.
+     */
+    private fun discoverAfterSave(store: AccountStore, account: Account, davAccount: DavAccount) {
+        val outcome = CollectionDiscovery.discover(
+            factory = UiDependencies.httpClientFactory(this),
+            classifier = UiDependencies.errorClassifier(),
+            davAccount = davAccount,
+        )
+        SyncLog(this).appendDiscovery(
+            davAccount.label,
+            outcome.logLevel,
+            outcome.summary,
+            outcome.notes,
+        )
+        var update: CollectionUpdate? = null
+        if (outcome.completed) {
+            update = try {
+                store.updateCollections(account) { current ->
+                    CollectionDiscovery.merge(current, outcome.collections, outcome.retiresMissing)
+                }
+            } catch (e: Exception) {
+                null
+            }
+            if (update != null) {
+                SyncScheduler.applySelection(this, account, update.after)
+                // A walk that ran to the end, as the daily one would have: the next sync need not
+                // spend another one today.
+                SyncPreferences(this).setLastEnumeratedAt(account, System.currentTimeMillis())
+            }
+        }
+        val found = if (update != null) outcome.collections.size else 0
+        val details = (listOf(outcome.summary) + outcome.notes).joinToString("\n")
+        // A walk that did not finish learned nothing about how many Collections there are, so it
+        // must not be told apart from one that finished and found none only in the details.
+        val listed = outcome.completed && update != null
+        main.post { if (isActive()) finishWithDiscovery(found, details, listed) }
     }
 
     /**
@@ -836,6 +1220,9 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
      * it was — a mistyped passphrase must not cost an identity that was already working — and
      * dropping an imported identity deletes its archive, which nothing else can reach.
      *
+     * [pending] is the executor's own copy of the picked file and its passphrase, taken on the main
+     * thread when Save was tapped. Both are wiped here, whatever the outcome.
+     *
      * @return [saved], or a copy naming the certificate that is now in force.
      */
     private fun installCertificate(
@@ -844,8 +1231,8 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
         account: Account,
         saved: DavAccount,
         prior: ClientCertificateSource?,
+        pending: PendingImport?,
     ): DavAccount {
-        val pending = pendingImport
         if (pending == null) {
             if (prior is ClientCertificateSource.Imported &&
                 saved.certificate !is ClientCertificateSource.Imported
@@ -855,17 +1242,17 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
             }
             return saved
         }
-        var failure: String? = null
+        var importFailed = false
         val result = try {
             certificates.import(account, pending.archive, pending.passphrase)
         } catch (e: Exception) {
-            failure = e.javaClass.simpleName
+            importFailed = true
             null
         } finally {
             // The user's passphrase is used once and dropped: the archive is re-wrapped, and this
-            // is the one secret on the screen most likely to be reused elsewhere. The archive is
-            // kept for now — a wrong passphrase is retyped against the same file.
-            pending.passphrase.fill('\u0000')
+            // is the one secret on the screen most likely to be reused elsewhere. This is a copy:
+            // the screen keeps its own archive for a retype, and drops its passphrase in reportImport.
+            pending.wipe()
         }
         val applied = if (result is CertificateImportResult.Success) {
             saved.copy(certificate = ClientCertificateSource.Imported)
@@ -873,35 +1260,45 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
             // Whatever the Account had before this save, it still has: it is not the import's loss.
             saved.copy(certificate = prior)
         }
-        var saveFailure: String? = null
+        var saveFailed = false
         try {
             store.save(applied)
         } catch (e: Exception) {
-            saveFailure = e.javaClass.simpleName
+            saveFailed = true
+        }
+        // What the identity the Account keeps says about itself, so the section can describe it.
+        val priorInfo = if (result !is CertificateImportResult.Success && prior is ClientCertificateSource.Imported) {
+            try {
+                certificates.info(account)
+            } catch (e: Exception) {
+                null
+            }
+        } else {
+            null
         }
         main.post {
             if (!isActive()) return@post
-            reportImport(result, prior)
-            failure?.let { showCertificateFailure(getString(R.string.certificate_import_failed, it)) }
-            saveFailure?.let {
-                val message = getString(R.string.save_failed, it)
-                reportFailure(message, message)
+            reportImport(result, prior, priorInfo)
+            if (importFailed) showCertificateFailure(getString(R.string.certificate_import_failed_plain))
+            if (saveFailed) {
+                // The Account itself was saved before this; only the certificate step was not. It
+                // is said in the certificate section, which nothing after this rewrites: the card's
+                // summary belongs to the check that is still running, and so does the busy state.
+                applyAdvanced(true)
+                showCertificateFailure(getString(R.string.certificate_save_failed))
             }
         }
-        return if (saveFailure == null) applied else saved
+        return if (saveFailed) saved else applied
     }
 
-    private fun hasEmptyHeaderValue(): Boolean {
-        for (index in 0 until headerRows.childCount) {
-            val row = headerRows.getChildAt(index)
-            if (row.findViewById<EditText>(R.id.header_name).text.toString().trim().isEmpty()) continue
-            if (row.findViewById<EditText>(R.id.header_value).text.isEmpty()) return true
-        }
-        return false
-    }
-
-    private fun onStored(davAccount: DavAccount) {
-        setBusy(false)
+    /**
+     * [writtenRows] are the row views this save read, in the order their Headers were written, so
+     * each now names its position in the stored record. A row added while the save ran has none.
+     */
+    private fun onStored(davAccount: DavAccount, headerNames: List<String>, writtenRows: List<View>) {
+        savedHeaderNames.clear()
+        savedHeaderNames += headerNames
+        writtenRows.forEachIndexed { index, row -> row.tag = index }
         if (!stored) {
             stored = true
             // The label is the account identity; renaming would create a second account and a
@@ -918,7 +1315,10 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
                 },
             )
         }
+        // Save stays disabled until the check has an answer: a second tap would save again over a
+        // check still out on the network, and its answer would land on the wrong attempt.
         probeCard.visibility = View.VISIBLE
+        probeSaved.visibility = View.VISIBLE
         probeSummary.setText(R.string.validation_progress)
         detailsText = ""
         probeDetails.text = ""
@@ -926,10 +1326,15 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
         probeToggle.setText(R.string.details)
     }
 
-    private fun reportFailure(summary: String, details: String) {
+    /**
+     * A failure the screen stays open for. [saved] says whether the Account was saved before it, so
+     * the line that says it is saved appears only when that is true.
+     */
+    private fun reportFailure(summary: String, details: String, saved: Boolean) {
         setBusy(false)
         reportedProblem = true
         probeCard.visibility = View.VISIBLE
+        probeSaved.visibility = if (saved) View.VISIBLE else View.GONE
         probeSummary.text = summary
         detailsText = details
         probeDetails.text = details
@@ -956,32 +1361,94 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
     }
 
     /**
-     * A save that worked is over: the form closes and the account list — where the account now is —
-     * comes back.
-     *
-     * Only a clean run closes. The check runs after the account is already stored, so a server that
-     * did not answer is a report about an account that exists, and the report is the reason to stay:
-     * the address or the credentials are on this screen, and the details expander is the only place
-     * the evidence is shown. Anything reported along the way — a save failure, a certificate that
-     * would not import — keeps the screen open for the same reason, which is what [reportedProblem]
-     * is for.
+     * The server answered at another address on the same host. The Account is saved as typed, and
+     * the screen offers the address the server named: a DAV root that moved is something the user
+     * can confirm, not something to switch to unasked.
      */
-    private fun finishOrShow(outcome: ProbeOutcome) {
-        if (reportedProblem || outcome.error.summary != ErrorSummary.NO_ERROR) {
-            showOutcome(outcome)
-            return
-        }
-        // Said here rather than left to the list: the list shows an account that has never synced,
-        // which is not the same claim as the server having answered this address just now.
-        Toast.makeText(this, R.string.account_saved_reachable, Toast.LENGTH_SHORT).show()
-        finish()
+    private fun offerMovedAddress(attempt: DavAttempt) {
+        setBusy(false)
+        movedTo = attempt.url
+        probeCard.visibility = View.VISIBLE
+        probeSummary.text = getString(R.string.url_moved, loggableUrl(attempt.url))
+        detailsText = errorDetails(this, attempt.outcome.error)
+        probeDetails.text = detailsText
+        useAddressButton.visibility = View.VISIBLE
     }
 
-    private fun showOutcome(outcome: ProbeOutcome) {
+    private fun useMovedAddress() {
+        val target = movedTo ?: return
+        movedTo = null
+        useAddressButton.visibility = View.GONE
+        urlInput.setText(target)
+        save()
+    }
+
+    /**
+     * Shows the check's answer and keeps the screen open: the address or the Credentials are on this
+     * screen, and the details expander is the only place the evidence is shown.
+     *
+     * A redirect to another host is named as one. The Account's Headers would have gone with it, so
+     * it was not followed, and "check the address" is the useful reading.
+     */
+    private fun showOutcome(attempt: DavAttempt) {
+        setBusy(false)
+        val outcome = attempt.outcome
+        val elsewhere = redirectedElsewhere(attempt)
         probeCard.visibility = View.VISIBLE
-        probeSummary.text = outcome.error.summary
+        probeSummary.text = if (elsewhere != null) {
+            getString(R.string.url_redirected_elsewhere, loggableUrl(elsewhere))
+        } else {
+            outcome.error.summary
+        }
         detailsText = errorDetails(this, outcome.error)
         probeDetails.text = detailsText
+    }
+
+    /**
+     * Where a cross-origin redirect pointed, or null when the answer was not one. A redirect to the
+     * proxy's sign-in page is the proxy refusing the Credentials, which the classifier already says,
+     * so it is not reported as a wrong address.
+     */
+    private fun redirectedElsewhere(attempt: DavAttempt): String? {
+        val evidence = attempt.outcome.evidence
+        (evidence.transportFailure as? CrossOriginRequestRefused)?.let { return it.url.toString() }
+        val status = evidence.httpStatus ?: return null
+        if (status !in 300..399) return null
+        if (attempt.outcome.error.errorClass == ErrorClass.PROXY_REJECTED_CREDENTIALS) return null
+        val location = evidence.locationHeader ?: return null
+        val target = resolveUrl(attempt.url, location) ?: return null
+        return target.takeUnless { isSameOrigin(attempt.url, it) }
+    }
+
+    /**
+     * A save that worked is over: the form closes and the account list — where the account now is —
+     * comes back, with what discovery found.
+     *
+     * Only a clean run closes. Anything reported along the way — a certificate that would not
+     * import — keeps the screen open, which is what [reportedProblem] is for, and so does a walk that
+     * found nothing: the address is on this screen, and the walk's steps are in the details.
+     */
+    private fun finishWithDiscovery(found: Int, details: String, listed: Boolean) {
+        setBusy(false)
+        if (!reportedProblem && found > 0) {
+            Toast.makeText(
+                this,
+                resources.getQuantityString(R.plurals.setup_found_n, found, found),
+                Toast.LENGTH_LONG,
+            ).show()
+            finish()
+            return
+        }
+        probeCard.visibility = View.VISIBLE
+        if (found == 0) {
+            probeSummary.setText(if (listed) R.string.setup_found_none else R.string.setup_not_listed)
+            detailsText = details
+            probeDetails.text = details
+            probeDetails.visibility = View.VISIBLE
+            probeToggle.setText(R.string.details_hide)
+        } else {
+            probeSummary.text = resources.getQuantityString(R.plurals.setup_found_n, found, found)
+        }
     }
 
     private fun toggleDetails() {
@@ -1001,9 +1468,16 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
     /**
      * A picked `.p12` and the passphrase that opened it, held from the moment the file is chosen
      * until the Account exists to hold the re-wrapped copy. Deliberately not instance state: the
-     * passphrase is a secret, and a rotation means the file is picked again rather than kept.
+     * passphrase is a secret, and a rotation means the file is picked again rather than kept. The
+     * certificate source is left as it was while a file waits, so a file lost this way falls back
+     * to the identity the Account already has rather than to none.
      */
-    private class PendingImport(val archive: ByteArray, val passphrase: CharArray)
+    private class PendingImport(val archive: ByteArray, val passphrase: CharArray) {
+        fun wipe() {
+            passphrase.fill('\u0000')
+            archive.fill(0)
+        }
+    }
 
     private companion object {
         /**
@@ -1011,6 +1485,21 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
          * is a live credential and the user pastes it into a masked field.
          */
         val PROXY_HEADER_NAMES = listOf("CF-Access-Client-Id", "CF-Access-Client-Secret")
+
+        /**
+         * The save-time check's request: the same properties [DavProbe.propfind] asks for, so a
+         * check that follows redirects reads the answer the way the plain probe did.
+         */
+        val CHECK_BODY = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:propfind xmlns:d="DAV:">
+              <d:prop>
+                <d:resourcetype/>
+                <d:displayname/>
+                <d:current-user-principal/>
+              </d:prop>
+            </d:propfind>
+        """.trimIndent()
 
         const val KEY_URL = "url"
         const val KEY_LABEL = "label"
@@ -1020,11 +1509,18 @@ class AccountSetupActivity : AppCompatActivity(), KeyChainAliasCallback {
         const val CERT_KEYCHAIN = "keychain"
         const val CERT_IMPORTED = "imported"
         const val KEY_STORED = "stored"
+        const val KEY_URL_LOCKED = "urlLocked"
+        const val KEY_URL_INFO = "urlInfo"
         const val KEY_PASSWORD_CLEARED = "passwordCleared"
         const val KEY_ADVANCED_OPEN = "advancedOpen"
         const val KEY_HEADER_NAMES = "headerNames"
+        const val KEY_SAVED_HEADERS = "savedHeaderNames"
+        const val KEY_HEADER_STORED_INDICES = "headerStoredIndices"
+        const val KEY_PREFILLED = "prefilled"
         const val KEY_SUMMARY = "summary"
+        const val KEY_SAVED_VISIBLE = "savedVisible"
         const val KEY_DETAILS = "details"
         const val KEY_DETAILS_VISIBLE = "detailsVisible"
+        const val KEY_MOVED_TO = "movedTo"
     }
 }

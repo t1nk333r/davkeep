@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.OperationApplicationException
 import android.database.Cursor
 import android.net.Uri
+import android.os.TransactionTooLargeException
 import android.provider.CalendarContract
 import android.provider.CalendarContract.Attendees
 import android.provider.CalendarContract.Calendars
@@ -20,10 +21,16 @@ import org.json.JSONObject
 import app.davkeep.core.ChangeKind
 import app.davkeep.core.CollectionState
 import app.davkeep.core.DavCollection
+import app.davkeep.core.HeldReason
 import app.davkeep.core.LocalChange
 import app.davkeep.core.ProviderMapper
+import app.davkeep.core.RefusedReason
 import app.davkeep.core.RestorePlan
 import app.davkeep.core.UploadBody
+import app.davkeep.core.UploadResult
+import app.davkeep.core.UpsertResult
+import app.davkeep.provider.budgetGroups
+import app.davkeep.provider.writeHalving
 import java.time.ZoneId
 import java.util.UUID
 
@@ -31,6 +38,17 @@ private const val TAG = "CalendarMapper"
 
 /** SQLite stops accepting host parameters well before this; ids are deleted in chunks. */
 private const val ID_CHUNK = 500
+
+/**
+ * Where an upsert group is closed, in parcel bytes.
+ *
+ * A batch rides one Binder transaction of 1 MiB, shared with every other transaction the process
+ * has in flight, so a group stops at about a quarter of it. The estimate is [parcelCost]'s.
+ */
+private const val GROUP_BUDGET_BYTES = 256L * 1024L
+
+/** What one row's operation costs in a parcel beyond its text: the URI, the column names, the values. */
+private const val ROW_OVERHEAD_BYTES = 1024L
 
 /**
  * `Events.DIRTY` while this app holds the resource's bytes in an upload, written before they are
@@ -202,92 +220,147 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
         collection: DavCollection,
         resources: Map<String, String>,
         etags: Map<String, String?>,
-    ): Int {
-        if (resources.isEmpty()) return 0
+    ): UpsertResult {
+        if (resources.isEmpty()) return UpsertResult(0)
         assertAccountRegistered(account)
         val calendarId = ensureCalendar(account, collection)
+        // Parsed once for the whole call: the grouping below needs each resource's text columns, and
+        // a group the provider refuses is built again from the same parse.
+        val parsed = LinkedHashMap<String, ParsedResource>()
+        var unreadable = 0
+        for ((name, body) in resources) {
+            parsed[name] = try {
+                parseResource(body)
+            } catch (e: Exception) {
+                // One unparseable resource must not cost the rest of the batch. Its ETag is not
+                // stored, so the next run is offered it again.
+                Log.w(TAG, "Skipping $name: not usable as iCalendar", e)
+                unreadable++
+                continue
+            }
+        }
         // One query for the batch's rows rather than one per resource. A batch of fifty would
         // otherwise be fifty provider round trips to ask questions this Collection already answers,
         // and every one of them runs on the sync thread.
-        val claimed = rowsClaiming(account, calendarId, resources.keys)
-        class Built(val ops: ArrayList<ContentProviderOperation>, val rows: Int, val kept: Int)
+        val claimed = rowsClaiming(account, calendarId, parsed.keys)
+
         // One group's operations, built against one reading of the rows they claim. Built as a unit
         // because a batch the provider refuses has to be built a second time from the same names.
-        fun build(names: List<String>, claiming: Claimed): Built {
+        // [withoutSource] names resources too large for one transaction even alone: they are written
+        // with their stored copy withheld, exactly as an oversize text is.
+        fun build(names: List<String>, claiming: Claimed, withoutSource: Set<String>): Tally {
             val ops = ArrayList<ContentProviderOperation>()
             var written = 0
             var blocked = 0
+            var unusable = 0
             for (name in names) {
-                val body = resources.getValue(name)
                 if (name in claiming.blocked) {
                     blocked++
                     continue
                 }
-                val resource = try {
-                    parseResource(body)
-                } catch (e: Exception) {
-                    // One unparseable resource must not cost the rest of the batch.
-                    Log.w(TAG, "Skipping $name: not usable as iCalendar", e)
-                    continue
-                }
                 val existing = claiming.rows[name].orEmpty()
-                written += ResourceWriter(account, calendarId, name, body, resource, etags[name], existing)
-                    .write(ops)
+                val rows = ResourceWriter(
+                    account, calendarId, name, resources.getValue(name), parsed.getValue(name), etags[name], existing,
+                    withoutSource = name in withoutSource,
+                ).write(ops)
+                // A resource that gave no row — no VEVENT, no usable start — is one this phone cannot
+                // read; it is counted as such rather than as written.
+                if (rows > 0) written++ else unusable++
             }
-            return Built(ops, written, blocked)
+            return Tally(ops, written, blocked, unusable)
         }
-        // Resources are grouped whenever the text already queued would pass the byte budget: the
+
+        // One attempt at one group: what it did, or null when it did not fit in one transaction.
+        fun attempt(names: List<String>, claiming: Claimed, withoutSource: Set<String>, retried: Boolean = false): Tally? {
+            val built = build(names, claiming, withoutSource)
+            if (built.ops.isEmpty()) return built
+            return try {
+                resolver.applyBatch(authority, built.ops)
+                built.committed()
+            } catch (e: OperationApplicationException) {
+                // An editor changed one of these rows between the query above and this commit, and
+                // the guard on the operation that claimed otherwise refused it. The batch is one
+                // transaction, so nothing of it is on disk; building it again against the rows as
+                // they are now is what keeps one keystroke from costing the other forty-nine
+                // resources, and the row that moved is blocked this time and keeps its edit. A
+                // second refusal reaches the engine's per-Collection catch, which records the
+                // failure and offers the Collection again on the next run.
+                if (retried) throw e
+                Log.i(TAG, "${collection.id}: a row moved under a batch of ${names.size}; writing it again")
+                attempt(names, rowsClaiming(account, calendarId, names), withoutSource, retried = true)
+            } catch (e: TransactionTooLargeException) {
+                null
+            }
+        }
+
+        // Commits one group, halving it for as long as it does not fit in one transaction. The
+        // exception does not prove that nothing reached the provider: it is also thrown when the
+        // reply does not fit, after the batch committed. So a part is built from the rows as they
+        // are now. Built from the group's reading, it would insert every resource the committed
+        // batch already wrote a second time, under the same name. A resource that does not fit even
+        // alone is written with its stored copy withheld, exactly as an oversize text is.
+        fun commit(names: List<String>): Tally = writeHalving<String, Tally>(
+            names,
+            write = { part, split ->
+                val claiming = if (split) rowsClaiming(account, calendarId, part) else claimed
+                attempt(part, claiming, emptySet()) ?: run {
+                    if (part.size > 1) {
+                        Log.i(TAG, "${collection.id}: a batch of ${part.size} did not fit in one transaction; splitting it")
+                    }
+                    null
+                }
+            },
+            alone = { name ->
+                Log.w(TAG, "${collection.id}: $name does not fit in one transaction; writing it without its stored copy")
+                attempt(listOf(name), rowsClaiming(account, calendarId, listOf(name)), setOf(name)) ?: run {
+                    Log.w(TAG, "${collection.id}: $name does not fit in one transaction even without its stored copy")
+                    Tally(ArrayList(), written = 0, kept = 0, unusable = 1)
+                }
+            },
+            plus = Tally::plus,
+        )
+
+        // Resources are grouped whenever the text already queued would pass the parcel budget: the
         // provider applies a batch in the order it was appended — a master still precedes the
         // overrides that link to it by ORIGINAL_SYNC_ID — and a resource's rows, related rows and
         // source still commit together, because a group boundary is always a resource boundary.
         // Without the budget a batch of fifty large resources would be one Binder transaction of
         // tens of megabytes.
-        var kept = 0
-        val groups = ArrayList<List<String>>()
-        var group = ArrayList<String>()
-        var queuedBytes = 0
-        for ((name, body) in resources) {
-            if (name in claimed.blocked) {
-                kept++
-                continue
-            }
-            val bytes = utf8Length(body)
-            if (queuedBytes + bytes > SOURCE_CAP_BYTES && group.isNotEmpty()) {
-                groups += group
-                group = ArrayList()
-                queuedBytes = 0
-            }
-            group += name
-            queuedBytes += bytes
+        val unblocked = parsed.keys.filterNot { it in claimed.blocked }
+        var kept = parsed.size - unblocked.size
+        val groups = budgetGroups(unblocked, GROUP_BUDGET_BYTES, Int.MAX_VALUE) { name ->
+            parcelCost(resources.getValue(name), parsed.getValue(name))
         }
-        if (group.isNotEmpty()) groups += group
 
-        var rows = 0
+        var written = 0
         for (names in groups) {
-            var built = build(names, claimed)
-            if (built.ops.isNotEmpty()) {
-                try {
-                    resolver.applyBatch(authority, built.ops)
-                } catch (e: OperationApplicationException) {
-                    // An editor changed one of these rows between the query above and this commit,
-                    // and the guard on the operation that claimed otherwise refused it. The batch is
-                    // one transaction, so nothing of it is on disk; building it again against the
-                    // rows as they are now is what keeps one keystroke from costing the other forty
-                    // nine resources, and the row that moved is blocked this time and keeps its
-                    // edit. A second refusal reaches the engine's per-Collection catch, which
-                    // records the failure and offers the Collection again on the next run.
-                    Log.i(TAG, "${collection.id}: a row moved under a batch of ${names.size}; writing it again")
-                    built = build(names, rowsClaiming(account, calendarId, names))
-                    if (built.ops.isNotEmpty()) resolver.applyBatch(authority, built.ops)
-                }
-            }
-            rows += built.rows
-            kept += built.kept
+            val tally = commit(names)
+            written += tally.written
+            kept += tally.kept
+            unreadable += tally.unusable
         }
         if (kept > 0) {
             Log.i(TAG, "${collection.id}: $kept resource(s) hold a local edit and were not written over")
         }
-        return rows
+        return UpsertResult(written = written, heldBack = kept, unreadable = unreadable)
+    }
+
+    /**
+     * One group's operations and what they would do, counted only for a group the provider committed.
+     *
+     * [written] is resources, not rows: a resource with three overrides is one item the server sent.
+     */
+    private class Tally(
+        val ops: ArrayList<ContentProviderOperation>,
+        val written: Int,
+        val kept: Int,
+        val unusable: Int,
+    ) {
+        /** The counts alone, once the operations are on disk. */
+        fun committed(): Tally = Tally(ArrayList(), written, kept, unusable)
+
+        operator fun plus(other: Tally): Tally =
+            Tally(ArrayList(), written + other.written, kept + other.kept, unusable + other.unusable)
     }
 
     /**
@@ -605,27 +678,32 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
     }
 
     /**
-     * The resource's text, or null when it cannot be produced.
+     * What step U does with the resource: its text, a reason it is held, or a refusal.
      *
-     * A deletion returns an empty body rather than null: null means "these bytes cannot be produced"
-     * and counts as pending, while a `DELETE` needs no bytes at all.
+     * A deletion returns an empty body: a `DELETE` needs no bytes at all.
+     *
+     * A held change is reported by its reason alone. The log it reaches is one the user shares, and a
+     * title, a description or an href says something about the user's day that a reason does not.
      *
      * The resource's rows are marked [IN_FLIGHT] before they are read, which is what later lets an
      * edit that arrived while the request was out be told apart from the one being sent.
      */
-    override fun serialize(account: Account, collection: DavCollection, change: LocalChange): UploadBody? {
-        if (change.kind == ChangeKind.DELETE) return UploadBody("", change.uid.orEmpty())
+    override fun serialize(account: Account, collection: DavCollection, change: LocalChange): UploadResult {
+        if (change.kind == ChangeKind.DELETE) return UploadResult.Send(UploadBody("", change.uid.orEmpty()))
         assertAccountRegistered(account)
-        val calendarId = findCalendarId(account, collection) ?: return null
+        // No calendar row means no rows of the resource either: nothing to read the event from.
+        val calendarId = findCalendarId(account, collection) ?: return UploadResult.Held(HeldReason.NO_ITEM)
         // A create mints once and keeps the name; an update must never mint, because a resource's
         // UID is the server's and a second one in the body is a second event.
         val uid = when {
             change.uid != null -> change.uid
-            change.kind == ChangeKind.CREATE -> mintUid(account, change.rowId) ?: return null
-            else -> {
-                Log.w(TAG, "Event ${change.rowId} has no UID; not uploading it")
-                return null
-            }
+            // A UID the provider would not store is a write that can succeed next time.
+            change.kind == ChangeKind.CREATE -> mintUid(account, change.rowId) ?: return UploadResult.Held(HeldReason.NO_STORED_COPY)
+            // An update with no UID is a server copy that has none, which some exporters write. The
+            // update patches that copy, which keeps its components exactly as the server wrote them,
+            // so there is no UID to keep and none is invented. The empty one is never written into a
+            // body, and [markUploaded] leaves the column empty for it.
+            else -> ""
         }
         // Armed before the bytes are read, so that an edit which lands while the request is in
         // flight is visible afterwards as a row that is no longer [IN_FLIGHT]. Every live row of
@@ -641,19 +719,31 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
             // Nothing of the resource is live any more: the row was deleted or became a tombstone
             // between the queue being read and here, and there are no bytes to produce for it.
             Log.i(TAG, "Event ${change.rowId} has no live row left; not uploading it")
-            return null
+            return UploadResult.Held(HeldReason.NO_ITEM)
         }
-        val rows = readResourceRows(account, calendarId, change, uid) ?: return null
+        val rows = readResourceRows(account, calendarId, change, uid) ?: return UploadResult.Held(HeldReason.NO_ITEM)
         val name = change.key ?: "a new event"
         return when (val serialized = serializeResource(rows, System.currentTimeMillis(), ZoneId.systemDefault())) {
             is Serialized.Written -> {
                 serialized.notes.forEach { Log.i(TAG, "$name: $it") }
-                UploadBody(serialized.text, uid, unchanged = serialized.unchanged)
+                UploadResult.Send(UploadBody(serialized.text, uid, unchanged = serialized.unchanged))
             }
 
             is Serialized.Held -> {
                 Log.i(TAG, "Not uploading $name: ${serialized.reason}")
-                null
+                UploadResult.Held(heldReasonOf(serialized.reason))
+            }
+
+            Serialized.Refused -> {
+                Log.i(TAG, "Not uploading $name: it is a meeting, and the edit reaches more than its reminders")
+                // A create with a stored copy is a meeting the server said it no longer has, whose
+                // edit [resourceGone] turned back into a create. There is no server version to put
+                // back, so it cannot be undone either: it is held, with a reason the log can say.
+                if (change.key == null) {
+                    UploadResult.Held(HeldReason.MEETING_NOT_ON_SERVER)
+                } else {
+                    UploadResult.Refused(RefusedReason.MEETING)
+                }
             }
         }
     }
@@ -687,7 +777,9 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
         val calendarId = findCalendarId(account, collection) ?: return false
         val identity = ContentValues().apply {
             put(Events._SYNC_ID, key)
-            put(Events.UID_2445, uid)
+            // Empty for an update of a server copy that has no UID: the column stays empty as the
+            // read path left it, rather than holding a UID no component carries.
+            if (uid.isEmpty()) putNull(Events.UID_2445) else put(Events.UID_2445, uid)
             put(Events.SYNC_DATA1, etag)
             putSource(this, body)
             // The body just accepted is the resource's new source, so it decides the count as well:
@@ -802,14 +894,14 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
      * A [LocalChange.key] is adopted onto the master, which is what a create the server answered
      * `412` for needs: the name is taken, so it is no longer a create.
      *
-     * What proves the row is the one the answer is about differs with [sent], because the two
-     * callers stand in different places. A change that was sent was armed by [serialize], so an
-     * edit made while the server was saying no shows as a row that is no longer [IN_FLIGHT]. A
-     * change that was refused was never sent and never armed, and there was no window to arm
-     * against — this batch is one provider transaction, so its selections are evaluated with no
-     * editor write able to land between them and the clear, and any dirty row of the resource is
-     * the edit the refusal is about. A tombstone is armed in neither case: it is invisible to the
-     * editor and nothing can change it.
+     * What proves the row is the one the answer is about differs with [sent], because the callers
+     * stand in different places. A change that went through [serialize] was armed there, whether it
+     * was then sent or [serialize] refused it as a meeting edit, so an edit made since shows as a row
+     * that is no longer [IN_FLIGHT]. A read-only Collection's refusal never reached [serialize] and
+     * was never armed, and there was no window to arm against — this batch is one provider
+     * transaction, so its selections are evaluated with no editor write able to land between them
+     * and the clear, and any dirty row of the resource is the edit the refusal is about. A tombstone
+     * is armed in neither case: it is invisible to the editor and nothing can change it.
      *
      * The revert of a sent change is all-or-nothing across the resource, and that is what the
      * assertion in front of it buys. Row-by-row guards reverted the master while a sibling row kept
@@ -824,7 +916,7 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
      * `If-Match` and the server took the rejected body; with it, the second `PUT` carried
      * `If-Match` and was refused again.
      *
-     * A refusal is left row-by-row on purpose: it sends nothing, so a read-only Collection reverts
+     * A read-only refusal is left row-by-row on purpose: it sends nothing, so a read-only Collection reverts
      * what it can and gives the rest back at the next run, and no `PUT` can follow it to do damage.
      *
      * @return false when any row of the resource still holds an unsent edit, in which case the
@@ -1060,25 +1152,75 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
     /**
      * The `Calendars` row a Collection's events hang off.
      *
-     * `NAME` carries the Collection id, which is what makes the row findable again; the rest is
-     * refreshed on every sync so a renamed or recoloured Collection follows the server.
+     * `NAME` carries the Collection id, which is what makes the row findable again. What the server
+     * owns — the name, the access level, the lists the editor offers — is refreshed on every sync so
+     * a renamed Collection follows the server. What the user owns is written once, when the row is
+     * created: whether the calendar is shown and synced are switches in the Calendar app, and writing
+     * them on every run would undo the user's choice every fifteen minutes.
+     *
+     * The colour is both. It is the server's when the row is created, and after that it is written
+     * only when the server's colour moves, which [Calendars.CAL_SYNC1] remembers: a colour the user
+     * picked on the phone stays until the server says something new.
      */
     private fun ensureCalendar(account: Account, collection: DavCollection): Long {
-        val existing = findCalendarId(account, collection)
-        val values = calendarValues(account, collection)
+        val existing = findCalendar(account, collection)
+        val serverColor = collection.color?.toString()
         if (existing != null) {
+            val values = calendarValues(account, collection)
+            if (serverColor != null && serverColor != existing.appliedColor) {
+                putColor(values, collection.color)
+                values.put(Calendars.CAL_SYNC1, serverColor)
+            }
             resolver.update(
                 decorated(CalendarContract.Calendars.CONTENT_URI, account),
                 values,
                 "${Calendars._ID}=?",
-                arrayOf(existing.toString()),
+                arrayOf(existing.id.toString()),
             )
-            return existing
+            return existing.id
+        }
+        val values = calendarValues(account, collection).apply {
+            put(Calendars.ACCOUNT_NAME, account.name)
+            put(Calendars.ACCOUNT_TYPE, account.type)
+            put(Calendars.SYNC_EVENTS, 1)
+            put(Calendars.VISIBLE, 1)
+            if (serverColor != null) {
+                putColor(this, collection.color)
+                put(Calendars.CAL_SYNC1, serverColor)
+            }
         }
         val uri = resolver.insert(decorated(CalendarContract.Calendars.CONTENT_URI, account), values)
         val id = uri?.lastPathSegment?.toLongOrNull()
         checkNotNull(id) { "The calendar provider refused the Calendar row for ${collection.id}" }
         return id
+    }
+
+    /**
+     * Written only when the Collection names a colour. A null Integer under this key is not "no
+     * colour" to the provider, it is a value it cannot read: the row is stored with a null in a
+     * column it unboxes on the way in, the insert throws, and the whole Collection fails as though
+     * the server had answered badly. Leaving the key out is what falls back.
+     */
+    private fun putColor(values: ContentValues, color: Int?) {
+        color?.let { values.put(Calendars.CALENDAR_COLOR, it) }
+    }
+
+    /** A Collection's `Calendars` row, and the server colour this app last wrote onto it. */
+    private class CalendarRow(val id: Long, val appliedColor: String?)
+
+    private fun findCalendar(account: Account, collection: DavCollection): CalendarRow? {
+        val selection = "${Calendars.ACCOUNT_NAME}=? AND ${Calendars.ACCOUNT_TYPE}=? AND ${Calendars.NAME}=?"
+        val args = arrayOf(account.name, account.type, collection.id)
+        resolver.query(
+            CalendarContract.Calendars.CONTENT_URI,
+            arrayOf(Calendars._ID, Calendars.CAL_SYNC1),
+            selection,
+            args,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) return CalendarRow(cursor.getLong(0), cursor.getString(1))
+        }
+        return null
     }
 
     /**
@@ -1161,9 +1303,8 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
         return null
     }
 
+    /** The server-owned columns, written on every sync; [ensureCalendar] adds the insert-only ones. */
     private fun calendarValues(account: Account, collection: DavCollection): ContentValues = ContentValues().apply {
-        put(Calendars.ACCOUNT_NAME, account.name)
-        put(Calendars.ACCOUNT_TYPE, account.type)
         put(Calendars.NAME, collection.id)
         put(Calendars.CALENDAR_DISPLAY_NAME, collection.displayName?.takeIf { it.isNotBlank() } ?: collection.id)
         // The access level is the calendar's half of the read-only switch: the stock app greys out
@@ -1178,17 +1319,10 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
         // calendar that lists none cannot be given a reminder or a free/busy value at all.
         put(Calendars.ALLOWED_REMINDERS, "0,1,2")
         put(Calendars.ALLOWED_AVAILABILITY, "0,1")
-        put(Calendars.SYNC_EVENTS, 1)
-        put(Calendars.VISIBLE, 1)
         put(Calendars.OWNER_ACCOUNT, account.name)
         // Nothing about the Collection names a zone; UTC is at least a zone the platform has, and
         // every all-day row this mapper writes is UTC anyway.
         put(Calendars.CALENDAR_TIME_ZONE, "UTC")
-        // Written only when the Collection names one. A null Integer under this key is not "no
-        // colour" to the provider, it is a value it cannot read: the row is stored with a null in a
-        // column it unboxes on the way in, the insert throws, and the whole Collection fails as
-        // though the server had answered badly. Leaving the key out is what falls back.
-        collection.color?.let { put(Calendars.CALENDAR_COLOR, it) }
     }
 
     // ---------------------------------------------------------------- writes
@@ -1211,9 +1345,17 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
          * is the decided answer rather than an accident.
          */
         private val overEdit: Boolean = false,
+        /**
+         * Whether the master's stored copy is withheld, as it is for a text over the cap: [upsert]
+         * says so for a resource that does not fit in one transaction even on its own.
+         */
+        private val withoutSource: Boolean = false,
     ) {
         private val nowMillis = System.currentTimeMillis()
         private val fallbackZone: ZoneId = ZoneId.systemDefault()
+
+        /** The resource's organiser, which makes every row of it a meeting: see [eventValues]. */
+        private val meetingOrganizer: String? = resource.meetingOrganizer
 
         /**
          * Appends this resource's operations to [batch] and returns how many event rows it writes.
@@ -1267,11 +1409,11 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
             val overrideCount = overrideRows(resource)
             val masterRef: RowRef
             if (plan.masterId != null) {
-                batch += eventUpdate(plan.masterId, eventValues(master, masterTimes, overrideCount))
+                batch += eventUpdate(plan.masterId, eventValues(master, masterTimes, overrideCount, update = true))
                 masterRef = RowRef.existing(plan.masterId)
             } else {
                 val at = batch.size
-                batch += eventInsert(eventValues(master, masterTimes, overrideCount))
+                batch += eventInsert(eventValues(master, masterTimes, overrideCount, update = false))
                 masterRef = RowRef.pending(at)
             }
             written++
@@ -1279,8 +1421,8 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
 
             for ((at, component) in overrides.withIndex()) {
                 val (event, times) = component
-                val values = eventValues(event, times, overrideCount)
                 val rowId = plan.overrideIds[at]
+                val values = eventValues(event, times, overrideCount, update = rowId != null)
                 val ref: RowRef
                 if (rowId != null) {
                     batch += eventUpdate(rowId, values)
@@ -1313,8 +1455,11 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
          * a row that carries no `_SYNC_ID`, which every override row here is, so an override the
          * user deletes leaves no tombstone and nothing dirty. A live override count below this one
          * is the only trace that deletion leaves, and [pendingPlan] reads it as one.
+         *
+         * [update] says the values go onto a row that exists, which decides how a missing `STATUS`
+         * is spelled: see below.
          */
-        private fun eventValues(event: ParsedEvent, times: EventTimes, overrides: Int): ContentValues {
+        private fun eventValues(event: ParsedEvent, times: EventTimes, overrides: Int, update: Boolean): ContentValues {
             val override = event.shape == EventShape.OVERRIDE
             val values = eventValuesOf(event, times)
             return ContentValues().apply {
@@ -1340,7 +1485,7 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
                     putNull(Events.ORIGINAL_SYNC_ID)
                     putNull(Events.ORIGINAL_INSTANCE_TIME)
                     putNull(Events.ORIGINAL_ALL_DAY)
-                    putSource(this, body)
+                    putSource(this, body, withheld = withoutSource)
                     put(Events.SYNC_DATA4, overrides)
                 }
                 put(Events.UID_2445, event.uid)
@@ -1358,14 +1503,33 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
                 put(Events.RRULE, values.rrule)
                 put(Events.RDATE, values.rdate)
                 put(Events.EXDATE, values.exdate)
-                // Omitted, not written as null, when the VEVENT carries no STATUS. A key that is
-                // present with a null value is what CalendarProvider2's update path unboxes when it
-                // asks whether the status changed, and that unboxing is an NPE inside the provider
-                // which fails the whole write — no event without a STATUS could ever be updated,
-                // only inserted. An absent STATUS and a null one say the same thing about the
-                // event, so leaving the column alone is the honest spelling of it.
-                values.status?.let { put(Events.STATUS, statusValue(it)) }
+                // Never written as null. A key that is present with a null value is what
+                // CalendarProvider2's update path unboxes when it asks whether the status changed,
+                // and that unboxing is an NPE inside the provider which fails the whole write. An
+                // insert without a STATUS leaves the column out. An update writes CONFIRMED, RFC
+                // 5545's reading of a missing STATUS: leaving the column alone there would keep a
+                // CANCELLED the server has since taken away. The upload reads a missing STATUS as
+                // CONFIRMED on both sides for the same reason, so this is never mistaken for an edit.
+                (values.status ?: if (update) EventStatus.CONFIRMED else null)
+                    ?.let { put(Events.STATUS, statusValue(it)) }
                 put(Events.AVAILABILITY, availabilityValue(values.transparency))
+                // A meeting names its organiser, and the phone's user is never assumed to be the
+                // one: the stock app offers an organiser's controls — editing the invitation,
+                // inviting guests — only where IS_ORGANIZER says so, and an upload refuses such an
+                // edit anyway. An event without an organiser is the account's own, said explicitly,
+                // because a column left alone would keep the organiser a meeting once had. Whether
+                // it is a meeting is the resource's, as the upload decides it: a component without
+                // an organiser of its own, in a resource where another names one, is a meeting too.
+                val organizer = event.organizer ?: meetingOrganizer
+                if (organizer != null) {
+                    put(Events.ORGANIZER, organizer)
+                    put(Events.HAS_ATTENDEE_DATA, 1)
+                    put(Events.GUESTS_CAN_MODIFY, 0)
+                    put(Events.IS_ORGANIZER, 0)
+                } else {
+                    put(Events.ORGANIZER, account.name)
+                    put(Events.IS_ORGANIZER, 1)
+                }
                 // What the read path writes is server state, never a local edit.
                 put(Events.DIRTY, 0)
             }
@@ -1409,13 +1573,35 @@ class CalendarMapper(private val context: Context) : ProviderMapper {
                     .withRowRef(Reminders.EVENT_ID, eventRef)
                     .build()
             }
+            // The organiser is a row of its own unless an ATTENDEE already names the same address,
+            // which is how most servers spell a meeting: that row is marked instead, so the
+            // Calendar app does not list the organiser twice.
+            val organizer = event.organizer
+            val organizerListed = organizer != null && event.attendees.any { it.email.equals(organizer, ignoreCase = true) }
             for (attendee in event.attendees) {
+                val isOrganizer = organizer != null && attendee.email.equals(organizer, ignoreCase = true)
                 val values = ContentValues().apply {
                     put(Attendees.ATTENDEE_EMAIL, attendee.email)
-                    put(Attendees.ATTENDEE_NAME, attendee.name)
-                    put(Attendees.ATTENDEE_RELATIONSHIP, Attendees.RELATIONSHIP_ATTENDEE)
+                    put(Attendees.ATTENDEE_NAME, attendee.name ?: if (isOrganizer) event.organizerName else null)
+                    put(
+                        Attendees.ATTENDEE_RELATIONSHIP,
+                        if (isOrganizer) Attendees.RELATIONSHIP_ORGANIZER else Attendees.RELATIONSHIP_ATTENDEE,
+                    )
                     put(Attendees.ATTENDEE_TYPE, attendeeType(attendee))
                     put(Attendees.ATTENDEE_STATUS, attendeeStatus(attendee.partstat))
+                }
+                batch += ContentProviderOperation.newInsert(attendeesUri)
+                    .withValues(values)
+                    .withRowRef(Attendees.EVENT_ID, eventRef)
+                    .build()
+            }
+            if (organizer != null && !organizerListed) {
+                val values = ContentValues().apply {
+                    put(Attendees.ATTENDEE_EMAIL, organizer)
+                    put(Attendees.ATTENDEE_NAME, event.organizerName)
+                    put(Attendees.ATTENDEE_RELATIONSHIP, Attendees.RELATIONSHIP_ORGANIZER)
+                    put(Attendees.ATTENDEE_TYPE, Attendees.TYPE_REQUIRED)
+                    put(Attendees.ATTENDEE_STATUS, Attendees.ATTENDEE_STATUS_NONE)
                 }
                 batch += ContentProviderOperation.newInsert(attendeesUri)
                     .withValues(values)
@@ -1562,6 +1748,34 @@ private fun statusValue(status: EventStatus): Int = when (status) {
     EventStatus.CANCELLED -> Events.STATUS_CANCELED
 }
 
+/** The serializer's reason, as the sync contract spells it: one to one. */
+private fun heldReasonOf(reason: HoldReason): HeldReason = when (reason) {
+    HoldReason.OVERSIZE -> HeldReason.OVERSIZE
+    HoldReason.NO_STORED_COPY -> HeldReason.NO_STORED_COPY
+    HoldReason.UNREADABLE_COPY -> HeldReason.UNREADABLE_COPY
+    HoldReason.SHARED_FILE -> HeldReason.SHARED_FILE
+    HoldReason.NO_ITEM -> HeldReason.NO_ITEM
+    HoldReason.NO_START -> HeldReason.NO_START
+    HoldReason.NEW_WITHOUT_START -> HeldReason.NEW_WITHOUT_START
+}
+
+/**
+ * What one resource's operations cost in a Binder parcel, estimated.
+ *
+ * A parcel carries a string as UTF-16, two bytes a character, so the text columns are counted twice:
+ * the stored copy on the master — when it is under the cap and therefore written at all — and every
+ * component's title, description and location. The rest of a row is small and about the same for
+ * every row, which [ROW_OVERHEAD_BYTES] stands for.
+ */
+internal fun parcelCost(body: String, resource: ParsedResource): Long {
+    val components = listOfNotNull(resource.master) + resource.overrides
+    var chars = if (body.length <= SOURCE_CAP_CHARS) body.length.toLong() else 0L
+    for (event in components) {
+        chars += (event.summary?.length ?: 0) + (event.description?.length ?: 0) + (event.location?.length ?: 0)
+    }
+    return 2L * chars + ROW_OVERHEAD_BYTES * components.size.coerceAtLeast(1)
+}
+
 /** `Events.STATUS` the other way; a value the provider keeps for another purpose is no status. */
 private fun statusOf(status: Int?): EventStatus? = when (status) {
     Events.STATUS_TENTATIVE -> EventStatus.TENTATIVE
@@ -1575,10 +1789,11 @@ private fun statusOf(status: Int?): EventStatus? = when (status) {
  *
  * The two columns are one fact: a text without its marker is a row whose next upload would patch a
  * resource it never kept, and a marker without a text is a row that would never be uploaded without
- * being held either.
+ * being held either. [withheld] marks a text as oversize whatever its length, for a resource that
+ * does not fit in one transaction with its copy.
  */
-private fun putSource(values: ContentValues, text: String) {
-    if (utf8Length(text) > SOURCE_CAP_BYTES) {
+private fun putSource(values: ContentValues, text: String, withheld: Boolean = false) {
+    if (withheld || text.length > SOURCE_CAP_CHARS) {
         values.putNull(Events.SYNC_DATA2)
         values.put(Events.SYNC_DATA3, SOURCE_OVERSIZE)
     } else {

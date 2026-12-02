@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    The card for an Account that was removed with its data kept.
+    The card for an Account that was disconnected with its data kept.
 
     Its own layout rather than the full card with pieces hidden. Almost nothing on the full card is
     true here — there is no server to sync with, no schedule, no certificate and no Collections —
@@ -8,6 +8,7 @@
     has stopped being true of this state.
 -->
 <com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:layout_marginBottom="12dp">
@@ -16,18 +17,42 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="12dp">
+        android:padding="16dp">
 
-        <TextView
-            android:id="@+id/account_label"
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:textAppearance="?attr/textAppearanceTitleMedium" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/account_label"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="2"
+                android:textAppearance="?attr/textAppearanceTitleMedium" />
+
+            <com.google.android.material.chip.Chip
+                android:id="@+id/account_status_chip"
+                style="@style/Widget.Material3.Chip.Assist"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:clickable="false"
+                android:focusable="false"
+                app:chipIconVisible="true"
+                app:chipStrokeWidth="0dp"
+                app:ensureMinTouchTargetSize="false" />
+        </LinearLayout>
 
         <TextView
-            android:id="@+id/account_status"
+            android:id="@+id/account_status_detail"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/status_detail_disconnected"
             android:textAppearance="?attr/textAppearanceBodyMedium" />
 
         <LinearLayout
@@ -42,17 +67,16 @@
                 android:id="@+id/account_configure"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="@string/configure_account" />
+                android:text="@string/set_up_again" />
 
-            <!-- Text weight and the error colour, as on the full card: the only thing here that
-                 destroys data. -->
+            <!-- Text weight and the error colour: the only thing here that destroys data. -->
             <Button
                 android:id="@+id/account_remove"
                 style="?attr/borderlessButtonStyle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
-                android:text="@string/remove_account"
+                android:text="@string/delete_account"
                 android:textColor="?attr/colorError" />
 
         </LinearLayout>

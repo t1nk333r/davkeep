@@ -1,6 +1,7 @@
 package app.davkeep.ui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
@@ -51,4 +52,47 @@ class CollectionReportMergeTest {
 
         assertEquals(reported, mergeCollectionReports(emptyList(), reported))
     }
+
+    // ------------------------------------------------------------ records other builds wrote (screens-14)
+
+    @Test
+    fun `a stored entry with an error class this build does not know keeps the rest`() {
+        val entry = AccountReportJson.collectionReportOf(
+            id = "dav-1",
+            outcome = "FAILED",
+            errorClass = "A_CLASS_FROM_A_LATER_BUILD",
+            summary = "The server refused the request.",
+        )
+
+        assertEquals(CollectionReport("dav-1", CollectionOutcome.FAILED, null, "The server refused the request."), entry)
+    }
+
+    @Test
+    fun `a stored entry that names no Collection or an unknown outcome is dropped on its own`() {
+        assertNull(AccountReportJson.collectionReportOf(id = "", outcome = "OK", errorClass = "", summary = ""))
+        assertNull(AccountReportJson.collectionReportOf(id = "dav-1", outcome = "EXPLODED", errorClass = "", summary = ""))
+        // Empty is what org.json hands back for a field that is absent.
+        assertEquals(
+            CollectionReport("dav-1", CollectionOutcome.OK),
+            AccountReportJson.collectionReportOf(id = "dav-1", outcome = "OK", errorClass = "", summary = ""),
+        )
+    }
+
+    @Test
+    fun `a status this build does not know is no status`() {
+        assertNull(AccountReportJson.statusOf("ON_FIRE"))
+        assertNull(AccountReportJson.statusOf(""))
+        assertEquals(AccountStatus.PARTIAL, AccountReportJson.statusOf("PARTIAL"))
+    }
+
+    /** A verdict from before success times were stored: an OK or Partial run did succeed, at its last try. */
+    @Test
+    fun `an older verdict borrows the last try as its success only when it succeeded`() {
+        assertEquals(5_000L, AccountReportJson.authorityReportOf("OK", "", 0L, 5_000L)?.lastSuccessAt)
+        assertEquals(5_000L, AccountReportJson.authorityReportOf("PARTIAL", "", 0L, 5_000L)?.lastSuccessAt)
+        assertNull(AccountReportJson.authorityReportOf("FAILED", "", 0L, 5_000L)?.lastSuccessAt)
+        assertEquals(4_000L, AccountReportJson.authorityReportOf("FAILED", "", 4_000L, 5_000L)?.lastSuccessAt)
+        assertNull(AccountReportJson.authorityReportOf("ON_FIRE", "", 0L, 5_000L))
+    }
 }
+

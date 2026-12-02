@@ -22,22 +22,48 @@ internal object EnumerationDue {
      */
     const val DAY_MS: Long = 24L * 60 * 60 * 1000
 
+    const val HOUR_MS: Long = 60L * 60 * 1000
+
     /**
      * Whether a walk is due.
      *
-     * @param lastEnumeratedAt when the last walk of this Account ran to the end, or null when none
-     *   this build knows of ever has — either way there is nothing to have gone stale.
+     * Two conditions, both needed. The last success has to be stale: missing, a day old, or a stamp
+     * in the future this build cannot explain. And the last attempt has to be far enough back: a walk
+     * that failed is retried after one hour, then two, four, eight and sixteen, and then once a day.
+     *
+     * The backoff exists because a failing walk is not free. It runs before the run's own sync, and a
+     * server that does not answer costs each run its timeouts before the Collections are reached; at
+     * a fifteen-minute interval that was four failed walks an hour, each in the log.
+     *
+     * @param lastSuccess when the last walk of this Account ran to the end, or null when none this
+     *   build knows of ever has — either way there is nothing to have gone stale.
+     * @param lastAttempt when the last walk was started, whatever came of it, or null.
+     * @param failures failed walks in a row since the last success.
      */
-    fun decide(lastEnumeratedAt: Long?, now: Long): Boolean = when {
-        // Never walked: an Account's Collections are unknown until one is, which is the whole reason
-        // §8 promises a daily one.
-        lastEnumeratedAt == null -> true
+    fun decide(lastSuccess: Long?, lastAttempt: Long?, failures: Int, now: Long): Boolean {
+        val stale = when {
+            // Never walked: an Account's Collections are unknown until one is, which is the whole
+            // reason §8 promises a daily one.
+            lastSuccess == null -> true
 
-        // A stamp in the future is one this build cannot explain — a clock corrected backwards, or
-        // userdata restored from a device whose clock ran ahead. Believing it would suppress every
-        // walk until real time caught up with it, so it is read as "due" instead.
-        lastEnumeratedAt > now -> true
+            // A stamp in the future is one this build cannot explain — a clock corrected backwards,
+            // or userdata restored from a device whose clock ran ahead. Believing it would suppress
+            // every walk until real time caught up with it, so it is read as "due" instead.
+            lastSuccess > now -> true
 
-        else -> now - lastEnumeratedAt >= DAY_MS
+            else -> now - lastSuccess >= DAY_MS
+        }
+        if (!stale) return false
+
+        // The same reasoning for the attempt: no stamp, or one from the future, holds nothing back.
+        if (lastAttempt == null || lastAttempt > now) return true
+        return now - lastAttempt >= retryAfter(failures)
     }
+
+    /**
+     * How long after an attempt the next one waits: an hour after the first failure, doubling with
+     * each one after it, and never more than a day.
+     */
+    fun retryAfter(failures: Int): Long =
+        minOf(DAY_MS, HOUR_MS shl (failures - 1).coerceIn(0, 5))
 }

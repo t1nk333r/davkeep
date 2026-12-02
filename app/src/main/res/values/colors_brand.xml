@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The brand colours, for phones that have no wallpaper colours to offer.
+
+  On Android 12 and later DynamicColors replaces these with the wallpaper's own palette (see
+  DavProviderApplication). Below that, Material 3's baseline purple would be the app's colour, so
+  these give it one of its own. Light mode: a deep violet primary with white on it.
+-->
+<resources>
+    <color name="brand_primary">#5B4B9A</color>
+    <color name="brand_on_primary">#FFFFFF</color>
+</resources>

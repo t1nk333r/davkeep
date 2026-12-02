@@ -2,5 +2,4 @@
 <resources>
     <string name="app_name">DAVKeep</string>
     <string name="account_type_label">DAVKeep</string>
-    <string name="title_add_account">Add DAV account</string>
 </resources>

@@ -38,4 +38,14 @@ class BoundedReadTest {
             refused.message.orEmpty().contains("larger than"),
         )
     }
+
+    /** A screen names the limit in its own words, so the limit travels with the refusal. */
+    @Test
+    fun `a file over the ceiling is refused with its own type, carrying the limit`() {
+        val refused = assertThrows(FileTooLargeException::class.java) {
+            readBounded(ByteArrayInputStream(ByteArray(3 * 1024 * 1024 + 1)), max = 3 * 1024 * 1024)
+        }
+
+        assertEquals(3, refused.maxMegabytes)
+    }
 }

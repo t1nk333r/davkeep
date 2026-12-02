@@ -163,7 +163,15 @@ internal class CollectionSession(
             // Each page answers for itself, so the flag is cleared before asking: the page that
             // stops setting it is the one that finished the listing.
             members.clearTruncated()
-            listing = requestChanges(members, listing.token) as? Page.Listed ?: break
+            val next = requestChanges(members, listing.token)
+            if (next !is Page.Listed) {
+                // The server stopped answering for the pages it said were still to come. The flag
+                // was cleared for this page, so it is set again: what arrived is real, and the rest
+                // of the Collection is not known, which is not the same as known to be gone.
+                members.markTruncated()
+                break
+            }
+            listing = next
             pages++
         }
 
@@ -529,6 +537,16 @@ internal class Members {
     /** Forgets only the truncation, so the next page answers for itself. */
     fun clearTruncated() {
         truncated = false
+    }
+
+    /**
+     * Records that the listing holds less than the Collection, when the server said so other than
+     * with a marker — a page it would not serve after promising one. Withdraws the licence to delete
+     * as the marker does: [markCompleted] after this leaves [completed] false.
+     */
+    fun markTruncated() {
+        truncated = true
+        completed = false
     }
 
     fun add(item: MultiStatusItem.Response) {

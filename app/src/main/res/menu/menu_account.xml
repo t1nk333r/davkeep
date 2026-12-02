@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  An account card's overflow. The first three go to the network; the card disables them while one
+  of them is running for the Account, so a second tap cannot queue a second walk behind the first.
+  Disconnect is last and on its own, because it is the one that ends the Account's syncing.
+-->
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <group android:id="@+id/group_network">
+        <item
+            android:id="@+id/action_check_collections"
+            android:title="@string/refresh_collections" />
+
+        <item
+            android:id="@+id/action_add_collection"
+            android:title="@string/add_collection" />
+
+        <item
+            android:id="@+id/action_test_connection"
+            android:title="@string/diagnose" />
+    </group>
+
+    <group android:id="@+id/group_settings">
+        <item
+            android:id="@+id/action_edit_account"
+            android:title="@string/edit_account" />
+
+        <item
+            android:id="@+id/action_sync_settings"
+            android:title="@string/sync_settings" />
+    </group>
+
+    <group android:id="@+id/group_remove">
+        <item
+            android:id="@+id/action_disconnect"
+            android:title="@string/disconnect_account" />
+    </group>
+
+</menu>

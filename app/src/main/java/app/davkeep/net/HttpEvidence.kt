@@ -1,5 +1,7 @@
 package app.davkeep.net
 
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Response
 import app.davkeep.core.DavHttpClient
 import app.davkeep.core.ResponseEvidence
@@ -15,9 +17,6 @@ object HttpEvidence {
      * that a multistatus is never held in memory for diagnostics.
      */
     const val BODY_PEEK_BYTES = 2048L
-
-    /** One line must not be able to fill the log on its own. */
-    private const val MAX_LINE_CHARS = 200
 
     /**
      * The most a body parsed out of evidence may hold.
@@ -65,6 +64,7 @@ object HttpEvidence {
         body = body,
         requestMethod = response.request.method,
         certificateOffered = certificateOffered,
+        requestUrl = response.request.url.toString(),
     )
 
     /** The no-response case: the transport class is defined by the absence of a response. */
@@ -79,10 +79,6 @@ object HttpEvidence {
             certificateOffered = certificateOffered,
             transportFailure = cause,
         )
-
-    /** The first non-blank line, verbatim up to [MAX_LINE_CHARS], for `SyncError.firstBodyLine`. */
-    fun firstLine(body: String?): String? =
-        body?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()?.take(MAX_LINE_CHARS)
 
     /** Diagnostic reading only: a body that will not peek is never the failure being reported. */
     private fun peekBody(response: Response): String? = try {
@@ -122,4 +118,58 @@ object HttpEvidence {
         if (source.buffer.size > MAX_WHOLE_BODY_BYTES) return null
         return source.readUtf8()
     }
+}
+
+/** What [loggableUrl] returns for an address it cannot parse, so nothing of it is shown. */
+private const val UNREADABLE_ADDRESS = "(an address DAVKeep could not read)"
+
+/**
+ * An address as the log, a notification or a shared report may show it: scheme, host, port when it
+ * is not the scheme's default, and path.
+ *
+ * Everything else is dropped. A proxy's sign-in redirect carries a signed token in its query (a
+ * Cloudflare Access login URL holds a JWT in `meta`), userinfo is a password, and a fragment is
+ * nobody's business; the path is what tells one endpoint from another, and it is kept.
+ *
+ * [raw] may be relative — a `Location` header often is — and is then resolved against [base], the
+ * URL of the request it answered. An address that parses as neither gives a fixed phrase rather
+ * than any part of itself, because the part that would be shown is the part that failed to parse.
+ */
+fun loggableUrl(raw: String, base: String? = null): String {
+    val trimmed = raw.trim()
+    val url = base?.toHttpUrlOrNull()?.resolve(trimmed)
+        ?: trimmed.toHttpUrlOrNull()
+        ?: return UNREADABLE_ADDRESS
+    val host = if (':' in url.host) "[${url.host}]" else url.host
+    val port = if (url.port == HttpUrl.defaultPort(url.scheme)) "" else ":${url.port}"
+    return "${url.scheme}://$host$port${url.encodedPath}"
+}
+
+/** Every `http://` or `https://` address in a run of text. */
+private val URL_TOKEN = Regex("""(?i)\bhttps?://[^\s"'<>]+""")
+
+/**
+ * [text] with every web address in it cut to scheme, host and path: the userinfo, the query and the
+ * fragment go. A proxy's login redirect carries a signed token in its query, and an address typed
+ * with a password in it carries the password, and neither belongs in a log.
+ *
+ * Applied to every free-text field when a line is written and again when it is read, so lines an
+ * older build wrote are cleaned for the screen and for Share without rewriting the file. The
+ * error layer applies it to a response body's first line as well, because that line is shown and
+ * copied out of the app by every screen that renders an error, not only by the log.
+ */
+fun scrubUrls(text: String): String {
+    if (!text.contains("://")) return text
+    return URL_TOKEN.replace(text) { match -> scrubUrl(match.value) }
+}
+
+private fun scrubUrl(url: String): String {
+    val schemeEnd = url.indexOf("://") + 3
+    // The userinfo first, while the delimiters that could sit inside a password are still there to
+    // be skipped over: the authority ends at the first slash after the last '@' before it.
+    val pathStart = url.indexOf('/', schemeEnd).let { if (it < 0) url.length else it }
+    val at = url.lastIndexOf('@', pathStart - 1)
+    val withoutUser = if (at >= schemeEnd) url.substring(0, schemeEnd) + url.substring(at + 1) else url
+    val cut = withoutUser.indexOfFirst { it == '?' || it == '#' }
+    return if (cut < 0) withoutUser else withoutUser.substring(0, cut)
 }

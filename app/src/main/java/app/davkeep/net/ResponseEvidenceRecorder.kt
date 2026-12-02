@@ -1,5 +1,6 @@
 package app.davkeep.net
 
+import java.io.IOException
 import okhttp3.Interceptor
 import okhttp3.Response
 import app.davkeep.core.DavHttpClient
@@ -59,7 +60,16 @@ class ResponseEvidenceRecorder(private val client: DavHttpClient) : Interceptor 
     }
 
     override fun intercept(chain: Interceptor.Chain): Response {
-        val response = chain.proceed(chain.request())
+        val request = chain.request()
+        val response = try {
+            chain.proceed(request)
+        } catch (e: IOException) {
+            // The request got no answer, so the latest exchange has no status. Without this a
+            // dropped connection after a redirect is described by the redirect's 302. The redirect
+            // itself is left alone: it did happen, and a login redirect is still the evidence.
+            last = HttpEvidence.transportFailure(request.method, client.certificateOffered, e)
+            throw e
+        }
         // Read after the exchange, so a certificate offered during this handshake is included.
         val evidence = HttpEvidence.of(response, client.certificateOffered)
         last = evidence

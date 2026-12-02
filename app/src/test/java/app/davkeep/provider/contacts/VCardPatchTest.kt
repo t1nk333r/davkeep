@@ -3,6 +3,7 @@ package app.davkeep.provider.contacts
 import android.provider.ContactsContract.CommonDataKinds.GroupMembership
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.ContactsContract.CommonDataKinds.StructuredName
+import android.provider.ContactsContract.CommonDataKinds.Website
 import android.provider.ContactsContract.Data
 import java.time.Instant
 import org.junit.Assert.assertEquals
@@ -232,7 +233,134 @@ class VCardPatchTest {
         assertFalse(patch(null, rowsOf(source)).unchanged)
     }
 
+    /**
+     * A card with an `FN` and no `N` gives the provider a display name alone, and the provider splits
+     * it into components of its own. Those were never in the card, so they are no edit.
+     */
+    @Test
+    fun `a name the server spelled as FN alone is unchanged after the provider splits it`() {
+        val source = card("FN:Jane Doe", "TEL;TYPE=WORK:+1 555 0100")
+        val rows = rowsOf(source).map { providerFixups(it) }
+
+        assertTrue(patch(source, rows).unchanged)
+    }
+
+    @Test
+    fun `a name the provider filled the display name of is unchanged`() {
+        val source = card("FN:Jane Doe", "N:Doe;Jane;;;")
+        val rows = rowsOf(source).map { providerFixups(it) }
+
+        assertTrue(patch(source, rows).unchanged)
+    }
+
+    @Test
+    fun `a component typed into a name the server spelled as FN alone is an edit`() {
+        val source = card("FN:Jane Doe")
+        val rows = rowsOf(source).map { providerFixups(it) }.map { row ->
+            if (row.mimeType == StructuredName.CONTENT_ITEM_TYPE) {
+                row.copy(StructuredName.FAMILY_NAME, "Smith").copy(StructuredName.DISPLAY_NAME, "Jane Smith")
+            } else {
+                row
+            }
+        }
+
+        val patched = patch(source, rows)
+
+        assertFalse(patched.unchanged)
+        assertTrue(patched.text, patched.text.contains("FN:Jane Smith"))
+    }
+
+    /** A value this Collection has no group for is preserved, so the rows and the source agree. */
+    @Test
+    fun `categories that agree as a set leave the property alone`() {
+        val source = card("FN:Jane", "CATEGORIES:Friends,Unknown")
+
+        val patched = patch(source, rowsOf(source), categories = CategoryEdit(listOf("friends"), setOf("Friends")))
+
+        assertTrue(patched.unchanged)
+        assertTrue(patched.text, patched.text.contains("CATEGORIES:Friends,Unknown"))
+    }
+
+    /**
+     * Older builds read an unknown `TYPE` as `OTHER` with the word upper-cased into the label; this
+     * one reads it as `CUSTOM` in the server's case. A row written by the first is not an edit.
+     */
+    @Test
+    fun `a label an older build stored as OTHER matches the same label read as CUSTOM`() {
+        val source = card("FN:Jane", "TEL;TYPE=Satellite:+1 555 0100")
+        val rows = rowsOf(source).map { row ->
+            if (row.mimeType == Phone.CONTENT_ITEM_TYPE) {
+                row.copy(Phone.TYPE, Phone.TYPE_OTHER.toString()).copy(Phone.LABEL, "SATELLITE")
+            } else {
+                row
+            }
+        }
+
+        val patched = patch(source, rows)
+
+        assertTrue(patched.unchanged)
+        assertTrue(patched.text, patched.text.contains("TYPE=Satellite"))
+    }
+
+    /** A website is read the same way, so the same older row is no edit to a `URL` either. */
+    @Test
+    fun `a website label an older build stored as OTHER matches the same label read as CUSTOM`() {
+        val source = card("FN:Jane", "URL;TYPE=Portfolio:https://example.org")
+        val rows = rowsOf(source).map { row ->
+            if (row.mimeType == Website.CONTENT_ITEM_TYPE) {
+                row.copy(Website.TYPE, Website.TYPE_OTHER.toString()).copy(Website.LABEL, "PORTFOLIO")
+            } else {
+                row
+            }
+        }
+
+        val patched = patch(source, rows)
+
+        assertTrue(patched.unchanged)
+        assertTrue(patched.text, patched.text.contains("TYPE=Portfolio"))
+    }
+
+    @Test
+    fun `the upload names this app as its product`() {
+        val source = card("FN:Jane")
+
+        assertTrue(patch(source, rowsOf(source)).text.contains("PRODID:-//DAVKeep//DAVKeep//EN"))
+    }
+
     // ------------------------------------------------------------------ fixtures
+
+    /**
+     * What `ContactsProvider2` does to a name row on insert, reduced to what the fixtures need.
+     *
+     * A row with a display name and no components is split by its `NameSplitter` — first word given,
+     * last word family, anything between middle — and a row with components and no display name gets
+     * the components joined into one. Without this a test compares the row the read path wrote, which
+     * is not the row an upload ever reads back.
+     */
+    private fun providerFixups(row: DataRow): DataRow {
+        if (row.mimeType != StructuredName.CONTENT_ITEM_TYPE) return row
+        val values = row.values.toMutableMap()
+        val components = listOf(
+            StructuredName.PREFIX,
+            StructuredName.GIVEN_NAME,
+            StructuredName.MIDDLE_NAME,
+            StructuredName.FAMILY_NAME,
+            StructuredName.SUFFIX,
+        )
+        val display = values[StructuredName.DISPLAY_NAME]
+        if (components.all { values[it].isNullOrBlank() } && !display.isNullOrBlank()) {
+            val words = display.trim().split(Regex("\\s+"))
+            values[StructuredName.GIVEN_NAME] = words.first()
+            if (words.size > 1) values[StructuredName.FAMILY_NAME] = words.last()
+            if (words.size > 2) values[StructuredName.MIDDLE_NAME] = words.subList(1, words.size - 1).joinToString(" ")
+        } else if (display.isNullOrBlank()) {
+            values[StructuredName.DISPLAY_NAME] =
+                components.mapNotNull { column -> values[column]?.takeIf { it.isNotBlank() } }
+                    .joinToString(" ")
+                    .takeIf { it.isNotEmpty() }
+        }
+        return DataRow(row.mimeType, values, row.handle)
+    }
 
     /**
      * The rows the read path would have written for [text], shaped the way a query returns them: a

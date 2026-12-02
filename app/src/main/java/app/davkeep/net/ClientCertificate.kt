@@ -34,7 +34,7 @@ import app.davkeep.core.ClientIdentity
  * looks unconfigured.
  */
 class ClientCertificateUnavailableException(val alias: String, cause: Throwable?) :
-    Exception("The selected certificate is no longer available — reselect it.", cause)
+    Exception("Android's KeyChain has no usable key or certificate for the alias \"$alias\".", cause)
 
 /**
  * The alias an imported identity is offered under. Nothing outside this manager ever sees it: the
@@ -85,27 +85,27 @@ internal class ClientKeyManager(
     private val identity: () -> ClientIdentity?,
 ) : X509ExtendedKeyManager() {
 
-    private val offered = AtomicBoolean(false)
+    private val presented = AtomicBoolean(false)
 
     /** The identity of the handshake in flight, so its chain and key queries read the archive once. */
     private val chosen = AtomicReference<ClientIdentity?>(null)
 
     /**
-     * Whether the TLS stack asked for a client alias, set from inside the callback and never inferred
-     * from configuration: "a certificate is configured" and "a certificate was offered to the server"
-     * are different claims, and only the second one is evidence.
+     * Whether this manager handed the identity to a handshake, set from inside the callback and never
+     * inferred from configuration: "a certificate is configured" and "a certificate was sent to the
+     * server" are different claims, and only the second one is evidence.
+     *
+     * The callback firing is not enough. A callback that declines — no peer to check, another host, a
+     * key type the server did not ask for — sends no certificate, and reporting it as sent would make
+     * §5's "the certificate was sent and still refused" a claim about a request that carried none.
      */
-    val certificateOffered: Boolean get() = offered.get()
+    val certificateOffered: Boolean get() = presented.get()
 
     override fun chooseClientAlias(
         keyType: Array<out String>?,
         issuers: Array<out Principal>?,
         socket: Socket?,
-    ): String? {
-        // The observation is the callback firing, so the flag is set on entry, before deciding.
-        offered.set(true)
-        return select(keyType, peerOf(socket))
-    }
+    ): String? = select(keyType, peerOf(socket))
 
     // OkHttp hands TLS to a socket, but an engine-based handshake must not silently lose the
     // certificate, and the platform default returns null there.
@@ -113,10 +113,7 @@ internal class ClientKeyManager(
         keyType: Array<out String>?,
         issuers: Array<out Principal>?,
         engine: SSLEngine?,
-    ): String? {
-        offered.set(true)
-        return select(keyType, peerOf(engine))
-    }
+    ): String? = select(keyType, peerOf(engine))
 
     /**
      * The decision, given the peer the handshake is with. Takes the peer as an argument so the two
@@ -128,6 +125,8 @@ internal class ClientKeyManager(
         if (!originAllows(origin, peer)) return null
         if (!accepts(keyTypes, identity.privateKey)) return null
         chosen.set(identity)
+        // Only here, on the one path that hands the identity over.
+        presented.set(true)
         return alias
     }
 

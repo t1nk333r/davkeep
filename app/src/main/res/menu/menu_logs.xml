@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Logs screen's actions. Search and Share are what a reader does with the log, so they sit in the
+  toolbar; the order, the note about what the log holds and Clear are asked for less often, and Clear
+  destroys what is there, so they wait in the overflow.
+-->
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/log_menu_search"
+        android:icon="@drawable/ic_log_search"
+        android:title="@string/log_menu_search"
+        app:actionViewClass="androidx.appcompat.widget.SearchView"
+        app:showAsAction="ifRoom|collapseActionView" />
+
+    <item
+        android:id="@+id/log_menu_share"
+        android:icon="@drawable/ic_log_share"
+        android:title="@string/share"
+        app:showAsAction="ifRoom" />
+
+    <item
+        android:id="@+id/log_menu_oldest_first"
+        android:checkable="true"
+        android:title="@string/log_menu_oldest_first"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/log_menu_about"
+        android:title="@string/log_menu_about"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/log_menu_clear"
+        android:title="@string/log_menu_clear"
+        app:showAsAction="never" />
+
+</menu>

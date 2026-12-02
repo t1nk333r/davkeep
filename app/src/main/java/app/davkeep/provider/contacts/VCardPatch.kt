@@ -21,8 +21,10 @@ import ezvcard.property.RawProperty
 import ezvcard.property.Uid
 import ezvcard.property.VCardProperty
 import ezvcard.util.PartialDate
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.LocalDate
+import java.util.Locale
 import ezvcard.property.Email as EzEmail
 import ezvcard.property.Nickname as EzNickname
 import ezvcard.property.Note as EzNote
@@ -63,6 +65,44 @@ internal sealed interface PhotoEdit {
 }
 
 /**
+ * Stands for "this contact has no photo" in `RawContacts.SYNC4`, the photo baseline. A real digest is
+ * 64 hex characters, so the two can never be confused, and a photo added later cannot hash to it.
+ */
+internal const val NO_PHOTO = "none"
+
+/**
+ * The photo bytes' identity, as stored in `RawContacts.SYNC4`.
+ *
+ * SHA-256 and not the provider's own bookkeeping: a digest of the bytes is unchanged by the writes
+ * this app makes around them, which is exactly what a `DATA_VERSION` baseline was not (issue #31).
+ */
+internal fun photoDigest(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+private val DIGEST = Regex("[0-9a-f]{64}")
+
+/**
+ * What the contact's photo row says about `PHOTO`, from the row's presence, the baseline the last
+ * write recorded, and the bytes the row holds now.
+ *
+ * A missing row is a deletion only when there was a photo to delete: a baseline that is a digest
+ * says the phone held one. A baseline of [NO_PHOTO], or none at all, says the phone never had one —
+ * the source's `PHOTO` was a link off the Origin, one that did not decode, or one nobody fetched —
+ * and the user cannot have deleted what they never saw, so the source's property is kept.
+ *
+ * A present row is unchanged while its bytes hash to the baseline. Bytes that cannot be read are no
+ * reason to delete a photo the user did not touch, so they keep the source's property too.
+ */
+internal fun photoDecision(rowPresent: Boolean, baseline: String?, bytes: ByteArray?): PhotoEdit {
+    if (!rowPresent) {
+        return if (baseline != null && DIGEST.matches(baseline)) PhotoEdit.Dropped else PhotoEdit.Kept
+    }
+    if (bytes == null) return PhotoEdit.Kept
+    if (baseline != null && baseline == photoDigest(bytes)) return PhotoEdit.Kept
+    return PhotoEdit.Rebuilt(bytes)
+}
+
+/**
  * What the contact's membership rows say about `CATEGORIES`: the titles of the groups the rows name,
  * and the titles of the groups this Collection has at all.
  *
@@ -73,7 +113,7 @@ internal sealed interface PhotoEdit {
 internal class CategoryEdit(val titles: List<String>, val groupTitles: Set<String>)
 
 /** This app's `PRODID`, which replaces whatever the source had on every write. */
-private const val PRODID = "-//satr//dav-provider-android//EN"
+private const val PRODID = "-//DAVKeep//DAVKeep//EN"
 
 /**
  * Rewrites one contact for upload: [source] with the property classes this app maps produced from
@@ -118,12 +158,12 @@ internal fun patchContact(
 
     rebuildName(vcard, current, derived, rows, created = source == null)
     rebuildNicknames(vcard, current, derived)
-    rebuildClass(vcard, EzTelephone::class.java, "TEL", current, derived, PHONE_COLUMNS, ::rewritePhone, ::buildPhone)
-    rebuildClass(vcard, EzEmail::class.java, "EMAIL", current, derived, EMAIL_COLUMNS, ::rewriteEmail, ::buildEmail)
-    rebuildClass(vcard, Address::class.java, "ADR", current, derived, ADDRESS_COLUMNS, ::rewriteAddress, ::buildAddress)
+    rebuildClass(vcard, EzTelephone::class.java, "TEL", current, derived, PHONE_COLUMNS, ::rewritePhone, ::buildPhone, PHONE_TYPE)
+    rebuildClass(vcard, EzEmail::class.java, "EMAIL", current, derived, EMAIL_COLUMNS, ::rewriteEmail, ::buildEmail, EMAIL_TYPE)
+    rebuildClass(vcard, Address::class.java, "ADR", current, derived, ADDRESS_COLUMNS, ::rewriteAddress, ::buildAddress, ADDRESS_TYPE)
     rebuildOrganization(vcard, current, derived)
     rebuildClass(vcard, EzNote::class.java, "NOTE", current, derived, NOTE_COLUMNS, ::rewriteNote, ::buildNote)
-    rebuildClass(vcard, EzUrl::class.java, "URL", current, derived, URL_COLUMNS, ::rewriteUrl, ::buildUrl)
+    rebuildClass(vcard, EzUrl::class.java, "URL", current, derived, URL_COLUMNS, ::rewriteUrl, ::buildUrl, URL_TYPE)
     rebuildClass(vcard, Birthday::class.java, "BDAY", current, derived, BIRTHDAY_COLUMNS, ::rewriteBirthday, ::buildBirthday)
     rebuildCategories(vcard, categories)
     rebuildPhoto(vcard, photo)
@@ -178,6 +218,8 @@ private fun <P : VCardProperty> rebuildClass(
     columns: List<String>,
     rewrite: (P, DataRow, DataRow) -> Unit,
     build: (DataRow) -> P?,
+    /** The kind's type and label columns, compared by [sameType] rather than column by column. */
+    typed: TypeColumns? = null,
 ) {
     val sourceRows = derived[rowsOf(type)].orEmpty()
     if (sourceRows.isEmpty() && current[rowsOf(type)].isNullOrEmpty()) return
@@ -198,7 +240,7 @@ private fun <P : VCardProperty> rebuildClass(
         val row = claimed.remove("$name:$index")
         when {
             row == null -> vcard.removeProperty(property)
-            !sameColumns(row, sourceRow, columns) -> rewrite(property, row, sourceRow)
+            !sameColumns(row, sourceRow, columns, typed) -> rewrite(property, row, sourceRow)
         }
     }
     for (row in added) build(row)?.let { vcard.addProperty(it) }
@@ -286,9 +328,16 @@ private fun rebuildName(
  * have derived — which is the source's `FN` in exactly that case.
  */
 private fun sameName(row: DataRow, source: DataRow, sourceFn: String?): Boolean {
-    if (NAME_COLUMNS.any { row.values[it] != source.values[it] }) return false
-    val display = row.values[StructuredName.DISPLAY_NAME]?.takeIf { it.isNotBlank() } ?: return true
-    val derived = source.values[StructuredName.DISPLAY_NAME]?.takeIf { it.isNotBlank() } ?: sourceFn ?: return false
+    // A source with no components — an `FN` and no `N`, or an `N` of nothing — gave the provider a
+    // display name alone, and the provider split it into components of its own. Those were never in
+    // the source, so they are not compared: the name is unchanged while the display name is.
+    val sourceHasComponents = NAME_COMPONENTS.any { !source.values[it].isNullOrBlank() }
+    val compared = if (sourceHasComponents) NAME_COLUMNS else PHONETIC_COLUMNS.map { it.first }
+    if (compared.any { row.values[it] != source.values[it] }) return false
+    val derived = source.values[StructuredName.DISPLAY_NAME]?.takeIf { it.isNotBlank() } ?: sourceFn
+    val display = row.values[StructuredName.DISPLAY_NAME]?.takeIf { it.isNotBlank() }
+        ?: return sourceHasComponents || derived == null
+    if (derived == null) return false
     return nameKey(display) == nameKey(derived)
 }
 
@@ -326,15 +375,19 @@ private fun rebuildOrganization(vcard: VCard, current: Map<String, List<DataRow>
 private fun rebuildCategories(vcard: VCard, edit: CategoryEdit) {
     val source = vcard.getProperties(Categories::class.java).flatMap { it.values }.filterNotNull()
     val titles = edit.titles.filter { it.isNotBlank() }.distinct()
-    val unchanged = titles.size == source.size && titles.all { title -> source.any { it.equals(title, ignoreCase = true) } }
-    if (unchanged) return
-
     val preserved = source.filter { value -> edit.groupTitles.none { it.equals(value, ignoreCase = true) } }
-    vcard.removeProperties(Categories::class.java)
     val values = (titles + preserved).distinct()
+    // Compared as sets, ignoring case: a source that repeats a value, orders the values its own way
+    // or carries one this Collection has no group for says the same thing as the rows, and is left
+    // exactly as the server wrote it.
+    if (values.caseFolded() == source.caseFolded()) return
+
+    vcard.removeProperties(Categories::class.java)
     if (values.isEmpty()) return
     vcard.addProperty(Categories().apply { this.values.addAll(values) })
 }
+
+private fun List<String>.caseFolded(): Set<String> = map { it.lowercase(Locale.ROOT) }.toSet()
 
 /**
  * `PHOTO`: dropped with its row, rebuilt from the display photo when the row changed, and left alone
@@ -374,9 +427,46 @@ private fun rowsOf(type: Class<*>): String = when (type) {
     else -> error("no data kind maps to ${type.simpleName}")
 }
 
-/** Whether [row] still says exactly what the source derived said, column by column. */
-private fun sameColumns(row: DataRow, source: DataRow, columns: List<String>): Boolean =
-    columns.all { column -> row.values[column] == source.values[column] }
+/**
+ * Whether [row] still says exactly what the source derived said, column by column — except a kind's
+ * type and label, which [sameType] compares when [typed] names them.
+ */
+private fun sameColumns(row: DataRow, source: DataRow, columns: List<String>, typed: TypeColumns? = null): Boolean =
+    columns.all { column ->
+        (typed != null && (column == typed.type || column == typed.label)) || row.values[column] == source.values[column]
+    } && (typed == null || sameType(row, source, typed))
+
+/** A kind's type column, its label column, and the value its `TYPE_OTHER` has. */
+private class TypeColumns(val type: String, val label: String, val other: Int)
+
+private val PHONE_TYPE = TypeColumns(Phone.TYPE, Phone.LABEL, Phone.TYPE_OTHER)
+private val EMAIL_TYPE = TypeColumns(Email.TYPE, Email.LABEL, Email.TYPE_OTHER)
+private val ADDRESS_TYPE = TypeColumns(StructuredPostal.TYPE, StructuredPostal.LABEL, StructuredPostal.TYPE_OTHER)
+private val URL_TYPE = TypeColumns(Website.TYPE, Website.LABEL, Website.TYPE_OTHER)
+
+/**
+ * Whether the row's type says what the source's did.
+ *
+ * `OTHER` with a label and `CUSTOM` with the same label, in any case, are one type. Older builds read
+ * a word they did not know as `OTHER` with the word upper-cased into the label; this one reads it as
+ * `CUSTOM` in the server's own case. A row written by the one and compared against a source read by
+ * the other has not been edited, and treating it as edited would rewrite the server's `TYPE` on every
+ * upload of the contact.
+ */
+private fun sameType(row: DataRow, source: DataRow, columns: TypeColumns): Boolean {
+    val rowType = row.values[columns.type]?.toIntOrNull()
+    val sourceType = source.values[columns.type]?.toIntOrNull()
+    val rowLabel = row.values[columns.label]
+    val sourceLabel = source.values[columns.label]
+    if (rowType == sourceType && rowLabel == sourceLabel) return true
+    val labelled = setOf(columns.other, TYPE_CUSTOM)
+    if (rowType == null || sourceType == null) return false
+    return rowType in labelled && sourceType in labelled &&
+        rowLabel != null && sourceLabel != null && rowLabel.equals(sourceLabel, ignoreCase = true)
+}
+
+/** `BaseTypes.TYPE_CUSTOM`, which every kind with a label shares. */
+private const val TYPE_CUSTOM = Phone.TYPE_CUSTOM
 
 private fun DataRow.text(column: String): String? = values[column]?.takeIf { it.isNotBlank() }
 
@@ -414,9 +504,7 @@ private fun rewritePhone(property: EzTelephone, row: DataRow, source: DataRow) {
     row.text(Phone.NUMBER)?.let { property.text = it }
     // A row whose value changed but whose type did not keeps the type list as the server spelled it,
     // which is the case the phone formatter produces on an untouched row.
-    if (row.values[Phone.TYPE] != source.values[Phone.TYPE] || row.values[Phone.LABEL] != source.values[Phone.LABEL]) {
-        property.replaceTypes(phoneTypes(row))
-    }
+    if (!sameType(row, source, PHONE_TYPE)) property.replaceTypes(phoneTypes(row))
 }
 
 /** The vCard's word for the row's type: the reverse of the read path's `emailType`. */
@@ -433,9 +521,7 @@ private fun buildEmail(row: DataRow): EzEmail? =
 
 private fun rewriteEmail(property: EzEmail, row: DataRow, source: DataRow) {
     row.text(Email.ADDRESS)?.let { property.value = it }
-    if (row.values[Email.TYPE] != source.values[Email.TYPE] || row.values[Email.LABEL] != source.values[Email.LABEL]) {
-        property.replaceTypes(emailTypes(row))
-    }
+    if (!sameType(row, source, EMAIL_TYPE)) property.replaceTypes(emailTypes(row))
 }
 
 /** The vCard's word for the row's type: the reverse of the read path's `addressType`. */
@@ -460,11 +546,7 @@ private fun rewriteAddress(property: Address, row: DataRow, source: DataRow) {
         property.label = null
         setAddressComponents(property, row)
     }
-    if (row.values[StructuredPostal.TYPE] != source.values[StructuredPostal.TYPE] ||
-        row.values[StructuredPostal.LABEL] != source.values[StructuredPostal.LABEL]
-    ) {
-        property.replaceTypes(addressTypes(row))
-    }
+    if (!sameType(row, source, ADDRESS_TYPE)) property.replaceTypes(addressTypes(row))
 }
 
 /**
@@ -497,7 +579,7 @@ private fun rewriteNote(property: EzNote, row: DataRow, source: DataRow) {
     row.text(Note.NOTE)?.let { property.value = it }
 }
 
-/** The vCard's word for the row's type: the reverse of the read path's `websiteType`. */
+/** The vCard's word for the row's type: the reverse of the read path's `websiteTypeOf`. */
 private fun websiteType(row: DataRow): String? = when (row.values[Website.TYPE]?.toIntOrNull()) {
     Website.TYPE_HOMEPAGE -> "HOME"
     Website.TYPE_WORK -> "WORK"
@@ -513,9 +595,7 @@ private fun buildUrl(row: DataRow): EzUrl? =
 
 private fun rewriteUrl(property: EzUrl, row: DataRow, source: DataRow) {
     row.text(Website.URL)?.let { property.value = it }
-    if (row.values[Website.TYPE] != source.values[Website.TYPE] || row.values[Website.LABEL] != source.values[Website.LABEL]) {
-        property.type = websiteType(row)
-    }
+    if (!sameType(row, source, URL_TYPE)) property.type = websiteType(row)
 }
 
 /**

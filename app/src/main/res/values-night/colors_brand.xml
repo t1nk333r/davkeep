@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dark mode's brand colours: a pale violet primary with deep violet on it, the light pair inverted
+     so the primary keeps its contrast on a dark surface. -->
+<resources>
+    <color name="brand_primary">#C7B9FF</color>
+    <color name="brand_on_primary">#2E2560</color>
+</resources>

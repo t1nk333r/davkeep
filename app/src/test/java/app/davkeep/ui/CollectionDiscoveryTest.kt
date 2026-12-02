@@ -1,5 +1,6 @@
 package app.davkeep.ui
 
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -8,6 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import app.davkeep.core.CollectionType
 import app.davkeep.core.DavCollection
+import app.davkeep.core.ErrorClass
 import app.davkeep.core.ResponseEvidence
 import app.davkeep.error.SyncErrorClassifierImpl
 
@@ -224,15 +226,19 @@ class CollectionDiscoveryTest {
             listOf(
                 "/.well-known/carddav (Depth 0)",
                 "/.well-known/caldav (Depth 0)",
-                "principal (Depth 0)",
-                "address book home (Depth 1)",
-                "calendar home (Depth 1)",
+                "Principal (Depth 0)",
+                "Address book home set (Depth 1)",
+                "Calendar home set (Depth 1)",
             ),
             probe.requested,
         )
         // The redirect the well-known path answered with is part of the record, not lost in it.
-        assertTrue(outcome.notes.first().contains("302 → $base"))
-        assertTrue(outcome.notes.first().contains("current-user-principal $principal"))
+        assertTrue(outcome.notes.first().startsWith("DAVKeep asked https://dav.invalid/.well-known/carddav for the principal address (PROPFIND, depth 0)."))
+        assertTrue(outcome.notes.first().contains("$base with status 302."))
+        assertTrue(outcome.notes.first().contains(principal))
+        assertTrue(outcome.retiresMissing)
+        assertNull(outcome.stopClass)
+        assertTrue(outcome.notes.none { it.contains('\u2192') })
     }
 
     @Test
@@ -258,14 +264,16 @@ class CollectionDiscoveryTest {
             listOf(
                 "/.well-known/carddav (Depth 0)",
                 "/.well-known/caldav (Depth 0)",
-                "base URL as principal (Depth 0)",
-                "principal (Depth 0)",
-                "address book home (Depth 1)",
-                "calendar home (Depth 1)",
+                "Base URL as the principal (Depth 0)",
+                "Principal (Depth 0)",
+                "Address book home set (Depth 1)",
+                "Calendar home set (Depth 1)",
             ),
             probe.requested,
         )
-        assertTrue(outcome.notes[0].contains("404, That path doesn't exist on the server"))
+        assertTrue(outcome.notes[0].contains("404"))
+        // A 404 is an answer, not a failure: the walk saw the whole server.
+        assertTrue(outcome.retiresMissing)
     }
 
     @Test
@@ -354,10 +362,11 @@ class CollectionDiscoveryTest {
         val outcome = CollectionDiscovery.walk(base, probe)
 
         assertFalse(outcome.completed)
+        assertFalse(outcome.retiresMissing)
         // Not even the address book that was listed: a partial enumeration may never be merged, or
         // the half that failed would look like a set of Collections that had disappeared.
         assertTrue(outcome.collections.isEmpty())
-        assertTrue(outcome.notes.any { it.contains("The server is having trouble") })
+        assertTrue(outcome.notes.any { it.startsWith("DAVKeep asked the calendar home set ") && it.contains("500") })
         assertEquals(5, probe.requested.size)
     }
 
@@ -378,22 +387,191 @@ class CollectionDiscoveryTest {
 
         assertFalse(outcome.completed)
         assertTrue(outcome.collections.isEmpty())
-        assertTrue(outcome.notes.any { it.contains("the server reported no address book or calendar") })
+        assertTrue(outcome.notes.any { it.startsWith("DAVKeep asked the address book home set ") && it.contains("no address book or calendar") })
     }
 
     @Test
-    fun `a redirect into the proxy's login page is reported as its class and is no Collection`() {
-        val login = "https://dav.invalid/cdn-cgi/access/login?redirect_url=%2Fdav%2F"
+    fun `a redirect into the proxy's login page ends the walk at the first request`() {
+        // The phone's own log: the proxy's team domain, a signed token in the query, on every step.
+        val login = "https://team.cloudflareaccess.com/cdn-cgi/access/login/dav.invalid?kid=x&meta=eyJ"
         val probe = probe { url -> answered(url, body = null, status = 302, location = login) }
+
+        val outcome = CollectionDiscovery.walk(base, listOf("CF-Access-Client-Id", "CF-Access-Client-Secret"), probe)
+
+        assertEquals(1, probe.requested.size)
+        assertFalse(outcome.completed)
+        assertFalse(outcome.retiresMissing)
+        assertEquals(ErrorClass.PROXY_REJECTED_CREDENTIALS, outcome.stopClass)
+        assertTrue(outcome.collections.isEmpty())
+        // Where the proxy wants to send the request is part of the record, by host and path only.
+        val note = outcome.notes.single()
+        assertTrue(note, note.contains("team.cloudflareaccess.com/cdn-cgi/access/login/dav.invalid with status 302"))
+        assertTrue(outcome.notes.none { it.contains('?') || it.contains("meta=") || it.contains('\u2192') })
+        // The outcome names the Headers the proxy turned away, by name.
+        assertTrue(outcome.summary.contains("CF-Access-Client-Id"))
+        assertTrue(outcome.summary.contains("CF-Access-Client-Secret"))
+    }
+
+    @Test
+    fun `a CardDAV well-known that fails with 503 retires no address book`() {
+        val calendarPrincipal = "https://dav.invalid/calendar/me/"
+        val probe = probe { url ->
+            when (url) {
+                "https://dav.invalid/.well-known/carddav" -> answered(url, body = null, status = 503)
+                "https://dav.invalid/.well-known/caldav" ->
+                    answered(calendarPrincipal, multistatus(response("/calendar/me/", principalProperty("/calendar/me/"))))
+                calendarPrincipal -> answered(
+                    url,
+                    multistatus(
+                        response("/calendar/me/", "<cal:calendar-home-set><d:href>/calendar/me/cals/</d:href></cal:calendar-home-set>"),
+                    ),
+                )
+                "https://dav.invalid/calendar/me/cals/" ->
+                    answered(url, multistatus(response("/calendar/me/cals/work/", collectionProperties("cal:calendar", "Work"))))
+                else -> error("unexpected request: $url")
+            }
+        }
+        val storedBook = collection(id = "dav-books", selected = true)
 
         val outcome = CollectionDiscovery.walk(base, probe)
 
+        assertTrue(outcome.completed)
+        assertFalse("a step failed, so the walk did not see every address book", outcome.retiresMissing)
+        val merged = CollectionDiscovery.merge(listOf(storedBook), outcome.collections, retire = outcome.retiresMissing)
+        assertTrue(merged.first { it.id == "dav-books" }.available)
+        assertEquals(2, merged.size)
+        // The merge still adds the new calendar, so the summary must not say nothing changed.
+        assertEquals(CollectionDiscovery.STEP_FAILED, outcome.summary)
+        assertFalse(outcome.summary.contains("as it was"))
+    }
+
+    /**
+     * RFC 6764 lets a principal name a home set on another host. The Account's client refuses that
+     * request before it is sent, so the walk neither stops on "could not reach the server" nor treats
+     * what it did not ask as empty.
+     */
+    @Test
+    fun `a home set on another server is not asked, and every stored Collection stays`() {
+        val elsewhere = "https://contacts.other.invalid/books/"
+        fun refused(url: String): DavAttempt {
+            val evidence = ResponseEvidence(
+                httpStatus = null,
+                locationHeader = null,
+                wwwAuthenticate = null,
+                contentType = null,
+                body = null,
+                requestMethod = DavProbe.METHOD,
+                certificateOffered = false,
+                transportFailure = app.davkeep.net.CrossOriginRequestRefused(url.toHttpUrl()),
+            )
+            return DavAttempt(url, emptyList(), ProbeOutcome("discovery", classifier.classify(evidence), evidence))
+        }
+        val probe = probe { url ->
+            when (url) {
+                "https://dav.invalid/.well-known/carddav" ->
+                    answered(url, multistatus(response("/dav/user/", principalProperty())))
+                "https://dav.invalid/.well-known/caldav" -> answered(url, body = null, status = 404)
+                principal -> answered(
+                    url,
+                    multistatus(
+                        response(
+                            "/dav/user/",
+                            "<c:addressbook-home-set><d:href>$elsewhere</d:href></c:addressbook-home-set>" +
+                                "<cal:calendar-home-set><d:href>/dav/user/cal/</d:href></cal:calendar-home-set>",
+                        ),
+                    ),
+                )
+                elsewhere -> refused(url)
+                calendars -> answered(url, multistatus(response("/dav/user/cal/work/", collectionProperties("cal:calendar", "Work"))))
+                else -> error("unexpected request: $url")
+            }
+        }
+
+        val outcome = CollectionDiscovery.walk(base, probe)
+
+        assertNull("an off-origin home set must not stop the walk", outcome.stopClass)
+        assertFalse(outcome.retiresMissing)
+        assertFalse(outcome.summary, outcome.summary.contains("Discovery found no Collections"))
+        assertTrue(outcome.summary, outcome.summary.contains("kept every stored Collection"))
+        val note = outcome.notes.single { it.contains("did not send this request") }
+        assertTrue(note, note.contains("did not send this request to contacts.other.invalid"))
+        assertTrue("a request that never went out is not described as asked", note.startsWith("DAVKeep did not ask "))
+        assertTrue(outcome.notes.none { it.contains("could not reach") })
+    }
+
+    @Test
+    fun `a principal that fails with 500 falls back to the base URL and retires nothing`() {
+        val probe = labelledProbe { url, label ->
+            when {
+                url == "https://dav.invalid/.well-known/carddav" ->
+                    answered(url, multistatus(response("/dav/user/", principalProperty())))
+                url == "https://dav.invalid/.well-known/caldav" -> answered(url, body = null, status = 404)
+                url == principal -> answered(url, body = null, status = 500)
+                url == base && label == "Base URL as a Collection" ->
+                    answered(url, multistatus(response("/dav/", collectionProperties("cal:calendar", "Overview"))))
+                else -> error("unexpected request: $label $url")
+            }
+        }
+        val other = collection(id = "dav-other", selected = true)
+
+        val outcome = CollectionDiscovery.walk(base, probe)
+
+        assertTrue(outcome.completed)
+        assertFalse(outcome.retiresMissing)
+        assertEquals(1, outcome.collections.size)
+        val merged = CollectionDiscovery.merge(listOf(other), outcome.collections, retire = outcome.retiresMissing)
+        assertTrue(merged.first { it.id == "dav-other" }.available)
+    }
+
+    @Test
+    fun `a server that cannot be reached ends the walk at the first request`() {
+        val probe = probe { url -> unreachable(url) }
+
+        val outcome = CollectionDiscovery.walk(base, probe)
+
+        assertEquals(1, probe.requested.size)
         assertFalse(outcome.completed)
-        assertTrue(outcome.collections.isEmpty())
-        assertTrue(outcome.notes.all { it.contains("Access denied by the proxy — the token is wrong or expired") })
-        // Where the proxy wants to send the request is part of the record: it names the proxy as the
-        // thing that refused, and no request ever goes there.
-        assertTrue(outcome.notes.first().contains("302 to $login"))
+        assertEquals(ErrorClass.TRANSPORT_FAILURE, outcome.stopClass)
+        assertTrue(outcome.notes.single().startsWith("DAVKeep asked https://dav.invalid/.well-known/carddav "))
+    }
+
+    @Test
+    fun `no note carries the address's password or a redirect's query`() {
+        val withPassword = "https://user:hunter2@dav.invalid/dav/"
+        val probe = probe { url ->
+            when {
+                url.endsWith("/.well-known/carddav") -> answered(
+                    url = principal,
+                    body = multistatus(response("/dav/user/", principalProperty())),
+                    hops = listOf(RedirectHop(302, "https://dav.invalid/dav/user/?token=s3cret")),
+                )
+                url.endsWith("/.well-known/caldav") ->
+                    answered(url, body = null, status = 302, location = "/elsewhere/?token=s3cret#frag")
+                url.startsWith("https://dav.invalid/dav/user/books/") || url.startsWith("https://user:hunter2@dav.invalid/dav/user/books/") ->
+                    answered(url, multistatus(response("/dav/user/books/personal/", collectionProperties("c:addressbook"))))
+                url.contains("/dav/user/cal/") ->
+                    answered(url, multistatus(response("/dav/user/cal/work/", collectionProperties("cal:calendar"))))
+                url.contains("/dav/user/") -> answered(url, multistatus(response("/dav/user/", homeSetProperties())))
+                else -> error("unexpected request: $url")
+            }
+        }
+
+        val outcome = CollectionDiscovery.walk(withPassword, probe)
+
+        assertTrue(outcome.notes.isNotEmpty())
+        assertTrue(outcome.notes.none { it.contains("hunter2") || it.contains("s3cret") || it.contains('?') || it.contains('#') })
+        assertTrue(outcome.notes[1].contains("https://dav.invalid/elsewhere/ with status 302"))
+    }
+
+    @Test
+    fun `a base URL that is not an address sends nothing`() {
+        val probe = probe { url -> error("unexpected request: $url") }
+
+        val outcome = CollectionDiscovery.walk("not an address", probe)
+
+        assertTrue(probe.requested.isEmpty())
+        assertFalse(outcome.completed)
+        assertEquals(1, outcome.notes.size)
     }
 
     @Test
@@ -416,7 +594,17 @@ class CollectionDiscoveryTest {
 
         assertFalse(outcome.completed)
         assertTrue(outcome.collections.isEmpty())
-        assertTrue(outcome.notes.any { it.contains("Something between the app and the server changed the response") })
+        // A web page is not a stopping answer: every step is asked, and none is mistaken for a listing.
+        assertEquals(
+            listOf(
+                "/.well-known/carddav (Depth 0)",
+                "/.well-known/caldav (Depth 0)",
+                "Base URL as the principal (Depth 0)",
+                "Base URL as a Collection (Depth 0)",
+            ),
+            probe.requested,
+        )
+        assertNull(outcome.stopClass)
     }
 
     @Test
@@ -485,16 +673,33 @@ class CollectionDiscoveryTest {
             }
         })
 
-    private class RecordingProbe(private val answer: (String) -> DavAttempt) : DiscoveryProbe {
+    private class RecordingProbe(private val answer: (String, String) -> DavAttempt) : DiscoveryProbe {
         val requested = ArrayList<String>()
 
         override fun propfind(url: String, depth: Int, body: String, label: String): DavAttempt {
             requested += "$label (Depth $depth)"
-            return answer(url)
+            return answer(url, label)
         }
     }
 
-    private fun probe(answer: (String) -> DavAttempt) = RecordingProbe(answer)
+    private fun probe(answer: (String) -> DavAttempt) = RecordingProbe { url, _ -> answer(url) }
+
+    private fun labelledProbe(answer: (String, String) -> DavAttempt) = RecordingProbe(answer)
+
+    /** No response at all, which the classifier reads as the transport class. */
+    private fun unreachable(url: String): DavAttempt {
+        val evidence = ResponseEvidence(
+            httpStatus = null,
+            locationHeader = null,
+            wwwAuthenticate = null,
+            contentType = null,
+            body = null,
+            requestMethod = DavProbe.METHOD,
+            certificateOffered = false,
+            transportFailure = java.net.ConnectException("Failed to connect to dav.invalid/192.0.2.1:443"),
+        )
+        return DavAttempt(url, emptyList(), ProbeOutcome("discovery", classifier.classify(evidence), evidence))
+    }
 
     /** A response body the classifier reads, so the class a step is reported under is the shipped one. */
     private fun answered(
@@ -607,6 +812,18 @@ class CollectionDiscoveryTest {
         val discovered = collection(id = "dav-new").copy(writable = true)
 
         assertFalse(CollectionDiscovery.merge(emptyList(), listOf(discovered)).single().writable)
+    }
+
+    @Test
+    fun `a walk that did not see everything keeps what it did not list`() {
+        val stored = collection(id = "dav-unseen", selected = true)
+        val asListed = collection(id = "dav-seen", displayName = "Seen")
+
+        val merged = CollectionDiscovery.merge(listOf(stored), listOf(asListed), retire = false)
+
+        assertTrue(merged.first { it.id == "dav-unseen" }.available)
+        assertTrue(merged.first { it.id == "dav-unseen" }.selected)
+        assertEquals(2, merged.size)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package app.davkeep.sync
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import app.davkeep.core.RemoteItem
 
@@ -63,5 +64,30 @@ class KeptHrefsTest {
         )
 
         assertEquals(setOf("/dav/user/cal/new.ics"), kept)
+    }
+
+    /**
+     * A full listing the server cut short names some members, and deleting every row it did not
+     * name would take the rest of the Collection with it. Step 6 does not run at all.
+     */
+    @Test
+    fun `a truncated full listing deletes nothing`() {
+        val members = Members().apply {
+            byKey["/dav/user/cal/new.ics"] = RemoteItem(href = "https://dav.invalid/dav/user/cal/new.ics", etag = "\"1\"")
+            markTruncated()
+            markCompleted()
+        }
+
+        assertNull(keptHrefsIfComplete(fullListing = true, local = local, members = members))
+    }
+
+    @Test
+    fun `a complete listing keeps what keptHrefs keeps`() {
+        val members = members(present = listOf("/dav/user/cal/new.ics"))
+
+        assertEquals(
+            keptHrefs(fullListing = true, local = local, members = members),
+            keptHrefsIfComplete(fullListing = true, local = local, members = members),
+        )
     }
 }

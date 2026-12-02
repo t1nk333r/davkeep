@@ -9,23 +9,21 @@ import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.ContactsContract.CommonDataKinds.StructuredName
 import android.provider.ContactsContract.CommonDataKinds.StructuredPostal
 import android.provider.ContactsContract.CommonDataKinds.Website
-import android.util.Log
 import ezvcard.Ezvcard
 import ezvcard.VCard
-import ezvcard.parameter.AddressType
-import ezvcard.parameter.EmailType
-import ezvcard.parameter.TelephoneType
 import ezvcard.property.Address
 import ezvcard.property.Birthday
 import ezvcard.property.Categories
 import ezvcard.property.FormattedName
 import ezvcard.property.Kind
+import ezvcard.property.Member
 import ezvcard.property.ProductId
 import ezvcard.property.RawProperty
 import ezvcard.property.Revision
 import ezvcard.property.Source
 import ezvcard.property.Telephone
 import ezvcard.property.Uid
+import ezvcard.property.VCardProperty
 import ezvcard.util.PartialDate
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -77,7 +75,7 @@ internal sealed interface PhotoSource {
 internal class ParsedVCard(
     /** The vCard UID, which lands in `RawContacts.SYNC1`. */
     val uid: String?,
-    /** A group vCard: RFC 6352's `KIND:group`, or the Apple spelling a vCard 3 server sends. */
+    /** A group vCard: RFC 6350's `KIND:group`, or the Apple spelling a vCard 3 server sends. */
     val isGroup: Boolean,
     /** The vCard's `FN`: a contact's display name, or a group's title. */
     val displayName: String?,
@@ -86,7 +84,10 @@ internal class ParsedVCard(
     val photo: PhotoSource?,
     /** `CATEGORIES` values: each names a group the contact belongs to. */
     val categories: List<String>,
-    /** `X-ADDRESSBOOKSERVER-MEMBER` UID references, as a group vCard writes them. */
+    /**
+     * The UIDs a group vCard names as members, `urn:uuid:` removed: RFC 6350's `MEMBER` in a 4.0
+     * card, or `X-ADDRESSBOOKSERVER-MEMBER` in the Apple spelling a vCard 3 server sends.
+     */
     val members: List<String>,
     /** Properties with no `ContactsContract` column of their own. */
     val unmappedProperties: Int,
@@ -106,12 +107,14 @@ internal fun parseVCard(text: String): ParsedVCard? = readVCard(text)?.let { map
  *
  * Separate from [parseVCard] because the write path needs the object itself: an upload is the stored
  * text patched, not a new vCard built from its mapping.
+ *
+ * Nothing is logged here: the caller knows which resource it asked about and says so, and this file
+ * stays free of Android calls so that malformed input can be tested on a plain JVM.
  */
 internal fun readVCard(text: String): VCard? = try {
     Ezvcard.parse(text).first()
 } catch (e: RuntimeException) {
     // ez-vcard reports malformed input as unchecked exceptions of several unrelated types.
-    Log.w(LOG_TAG, "Unparseable vCard", e)
     null
 }
 
@@ -138,6 +141,8 @@ internal fun mapVCard(vcard: VCard): ParsedVCard {
             is EzTitle -> titles += property
             is Categories -> categories += property.values.filter { it.isNotBlank() }
             is EzPhoto -> if (photo == null) photo = photoSource(property)
+            // RFC 6350's own spelling of a group's member, which a 4.0 server sends.
+            is Member -> property.uri?.let { members += memberUid(it) }
             is RawProperty -> when (property.propertyName.uppercase(Locale.ROOT)) {
                 // Apple's group convention, used because vCard 3 has no KIND.
                 "X-ADDRESSBOOKSERVER-KIND" ->
@@ -275,7 +280,7 @@ private fun phoneRow(telephone: Telephone, handle: String): DataRow? {
     val number = telephone.text?.takeIf { it.isNotBlank() }
         ?: telephone.uri?.number?.takeIf { it.isNotBlank() }
         ?: return null
-    val spec = phoneType(telephone.types)
+    val spec = phoneTypeOf(telephone.typeWords())
     return DataRow(
         Phone.CONTENT_ITEM_TYPE,
         buildMap {
@@ -289,7 +294,7 @@ private fun phoneRow(telephone: Telephone, handle: String): DataRow? {
 
 private fun emailRow(email: EzEmail, handle: String): DataRow? {
     val address = email.value?.takeIf { it.isNotBlank() } ?: return null
-    val spec = emailType(email.types)
+    val spec = emailTypeOf(email.typeWords())
     return DataRow(
         Email.CONTENT_ITEM_TYPE,
         buildMap {
@@ -313,7 +318,7 @@ private fun addressRow(address: Address, handle: String): DataRow? {
     // The server's own `LABEL`, when it sent one: it knows how the address is written locally.
     address.label?.takeIf { it.isNotBlank() }?.let { values[StructuredPostal.FORMATTED_ADDRESS] = it }
     if (values.isEmpty()) return null
-    val spec = addressType(address.types)
+    val spec = addressTypeOf(address.typeWords())
     values[StructuredPostal.TYPE] = spec.type.toString()
     spec.label?.let { values[StructuredPostal.LABEL] = it }
     return DataRow(StructuredPostal.CONTENT_ITEM_TYPE, values, handle)
@@ -337,7 +342,7 @@ private fun organizationRow(organization: EzOrganization?, titles: List<EzTitle>
 
 private fun websiteRow(url: EzUrl, handle: String): DataRow? {
     val value = url.value?.takeIf { it.isNotBlank() } ?: return null
-    val spec = websiteType(url)
+    val spec = websiteTypeOf(url.typeWords())
     return DataRow(
         Website.CONTENT_ITEM_TYPE,
         buildMap {
@@ -405,66 +410,115 @@ private fun partialDateValue(partial: PartialDate): String? {
 }
 
 /** A platform type constant, and the vCard's own word for the type when there is no constant. */
-private class TypeSpec(val type: Int, val label: String? = null)
+internal class TypeSpec(val type: Int, val label: String? = null)
 
-private fun phoneType(types: List<TelephoneType>): TypeSpec {
-    for (type in types) {
-        when (type.value.uppercase(Locale.ROOT)) {
-            "CELL", "MOBILE" -> return TypeSpec(Phone.TYPE_MOBILE)
-            "WORK" -> return TypeSpec(Phone.TYPE_WORK)
-            "HOME" -> return TypeSpec(Phone.TYPE_HOME)
-            "FAX" -> return TypeSpec(Phone.TYPE_FAX_HOME)
-            "PAGER" -> return TypeSpec(Phone.TYPE_PAGER)
-            "CAR" -> return TypeSpec(Phone.TYPE_CAR)
-            "ISDN" -> return TypeSpec(Phone.TYPE_ISDN)
-            "MAIN" -> return TypeSpec(Phone.TYPE_MAIN)
-            "TEXT", "TEXTPHONE" -> return TypeSpec(Phone.TYPE_TTY_TDD)
-            // Modifiers rather than kinds of number: they cannot decide the type on their own.
-            "BBS", "MODEM", "MSG", "PCS", "PREF", "VIDEO", "VOICE" -> Unit
-            else -> return TypeSpec(Phone.TYPE_OTHER, type.value.uppercase(Locale.ROOT))
-        }
-    }
-    return TypeSpec(Phone.TYPE_OTHER)
+/**
+ * The upper-cased `TYPE` values of a property, and the first one that names nothing this app knows,
+ * spelled as the server wrote it.
+ *
+ * The type is decided from the whole set and not from the first value: `TYPE=WORK,FAX` is a work
+ * fax whichever value a server lists first, and a modifier such as `PREF` or `VOICE` says nothing
+ * about the kind of number on its own.
+ */
+private class TypeSet(values: List<String?>, known: Set<String>) {
+    val words: Set<String> = values.filterNotNull().map { it.uppercase(Locale.ROOT) }.toSet()
+
+    /** A value outside [known], kept in its own case: it is the label a person reads. */
+    val custom: String? = values.filterNotNull()
+        .firstOrNull { it.isNotBlank() && it.uppercase(Locale.ROOT) !in known }
+
+    operator fun contains(word: String): Boolean = word in words
 }
 
-private fun emailType(types: List<EmailType>): TypeSpec {
-    for (type in types) {
-        when (type.value.uppercase(Locale.ROOT)) {
-            "HOME" -> return TypeSpec(Email.TYPE_HOME)
-            "WORK" -> return TypeSpec(Email.TYPE_WORK)
-            "CELL" -> return TypeSpec(Email.TYPE_MOBILE)
-            "PREF", "INTERNET" -> Unit
-            else -> return TypeSpec(Email.TYPE_OTHER, type.value.uppercase(Locale.ROOT))
-        }
+private val PHONE_WORDS = setOf(
+    "CELL", "MOBILE", "WORK", "HOME", "FAX", "PAGER", "CAR", "ISDN", "MAIN", "TEXTPHONE", "OTHER",
+    // Modifiers rather than kinds of number: they cannot decide the type on their own. `TEXT` is one
+    // of them — a number that takes texts is still a mobile, a home or a work number.
+    "BBS", "MODEM", "MSG", "PCS", "PREF", "VIDEO", "VOICE", "TEXT",
+)
+
+internal fun phoneTypeOf(values: List<String?>): TypeSpec {
+    val set = TypeSet(values, PHONE_WORDS)
+    return when {
+        "FAX" in set && "WORK" in set -> TypeSpec(Phone.TYPE_FAX_WORK)
+        // A fax alone, or a home fax, is the one fax kind left.
+        "FAX" in set -> TypeSpec(Phone.TYPE_FAX_HOME)
+        "TEXTPHONE" in set -> TypeSpec(Phone.TYPE_TTY_TDD)
+        // `CELL,WORK` stays a mobile: the schema declares no work mobile for an editor to show.
+        "CELL" in set || "MOBILE" in set -> TypeSpec(Phone.TYPE_MOBILE)
+        "PAGER" in set -> TypeSpec(Phone.TYPE_PAGER)
+        "CAR" in set -> TypeSpec(Phone.TYPE_CAR)
+        "ISDN" in set -> TypeSpec(Phone.TYPE_ISDN)
+        "MAIN" in set -> TypeSpec(Phone.TYPE_MAIN)
+        "WORK" in set -> TypeSpec(Phone.TYPE_WORK)
+        "HOME" in set -> TypeSpec(Phone.TYPE_HOME)
+        set.custom != null -> TypeSpec(Phone.TYPE_CUSTOM, set.custom)
+        else -> TypeSpec(Phone.TYPE_OTHER)
     }
-    return TypeSpec(Email.TYPE_OTHER)
 }
 
-private fun addressType(types: List<AddressType>): TypeSpec {
-    for (type in types) {
-        when (type.value.uppercase(Locale.ROOT)) {
-            "HOME" -> return TypeSpec(StructuredPostal.TYPE_HOME)
-            "WORK" -> return TypeSpec(StructuredPostal.TYPE_WORK)
-            "PREF", "DOM", "INTL", "POSTAL", "PARCEL" -> Unit
-            else -> return TypeSpec(StructuredPostal.TYPE_OTHER, type.value.uppercase(Locale.ROOT))
-        }
+private val EMAIL_WORDS = setOf("HOME", "WORK", "CELL", "MOBILE", "OTHER", "PREF", "INTERNET", "X400")
+
+internal fun emailTypeOf(values: List<String?>): TypeSpec {
+    val set = TypeSet(values, EMAIL_WORDS)
+    return when {
+        "WORK" in set -> TypeSpec(Email.TYPE_WORK)
+        "HOME" in set -> TypeSpec(Email.TYPE_HOME)
+        "CELL" in set || "MOBILE" in set -> TypeSpec(Email.TYPE_MOBILE)
+        set.custom != null -> TypeSpec(Email.TYPE_CUSTOM, set.custom)
+        else -> TypeSpec(Email.TYPE_OTHER)
     }
-    return TypeSpec(StructuredPostal.TYPE_OTHER)
 }
 
-private fun websiteType(url: EzUrl): TypeSpec =
-    when (url.type?.uppercase(Locale.ROOT)) {
-        "HOME", "HOMEPAGE" -> TypeSpec(Website.TYPE_HOMEPAGE)
-        "WORK" -> TypeSpec(Website.TYPE_WORK)
-        "BLOG" -> TypeSpec(Website.TYPE_BLOG)
-        "FTP" -> TypeSpec(Website.TYPE_FTP)
-        "PROFILE" -> TypeSpec(Website.TYPE_PROFILE)
-        null -> TypeSpec(Website.TYPE_OTHER)
-        else -> TypeSpec(Website.TYPE_OTHER, url.type.uppercase(Locale.ROOT))
-    }
+private val ADDRESS_WORDS = setOf("HOME", "WORK", "OTHER", "PREF", "DOM", "INTL", "POSTAL", "PARCEL")
 
-/** A `MEMBER` value is usually `urn:uuid:<uid>`; the reference itself is what identifies a member. */
-private fun memberUid(value: String): String {
+internal fun addressTypeOf(values: List<String?>): TypeSpec {
+    val set = TypeSet(values, ADDRESS_WORDS)
+    return when {
+        "WORK" in set -> TypeSpec(StructuredPostal.TYPE_WORK)
+        "HOME" in set -> TypeSpec(StructuredPostal.TYPE_HOME)
+        set.custom != null -> TypeSpec(StructuredPostal.TYPE_CUSTOM, set.custom)
+        else -> TypeSpec(StructuredPostal.TYPE_OTHER)
+    }
+}
+
+/**
+ * A property's `TYPE` values as the server spelled them.
+ *
+ * ez-vcard's typed values (`TelephoneType` and the like) lower-case any word they do not know, which
+ * would turn a label such as "Satellite" into "satellite" on every fetch. The raw parameter strings
+ * keep the case a person typed.
+ */
+private fun VCardProperty.typeWords(): List<String?> = parameters.types
+
+private val WEBSITE_WORDS = setOf("HOME", "HOMEPAGE", "WORK", "BLOG", "FTP", "PROFILE", "OTHER", "PREF")
+
+/**
+ * A `URL`'s type, read the way a phone, an email and an address are: a word this app has no constant
+ * for is the user's own label, kept as `CUSTOM` in the server's case, so a label typed on the phone
+ * comes back as the same label after the upload is read back.
+ */
+internal fun websiteTypeOf(values: List<String?>): TypeSpec {
+    val set = TypeSet(values, WEBSITE_WORDS)
+    return when {
+        "HOME" in set || "HOMEPAGE" in set -> TypeSpec(Website.TYPE_HOMEPAGE)
+        "WORK" in set -> TypeSpec(Website.TYPE_WORK)
+        "BLOG" in set -> TypeSpec(Website.TYPE_BLOG)
+        "FTP" in set -> TypeSpec(Website.TYPE_FTP)
+        "PROFILE" in set -> TypeSpec(Website.TYPE_PROFILE)
+        set.custom != null -> TypeSpec(Website.TYPE_CUSTOM, set.custom)
+        else -> TypeSpec(Website.TYPE_OTHER)
+    }
+}
+
+/**
+ * A `MEMBER` value is usually `urn:uuid:<uid>`; the reference itself is what identifies a member.
+ *
+ * The one spelling of a contact's identity a membership is matched on: the mapper keys the contacts
+ * it knows by this of their stored `UID`, so `UID:urn:uuid:x` and `MEMBER:x` meet, and so do the
+ * other way round.
+ */
+internal fun memberUid(value: String): String {
     val trimmed = value.trim()
     val prefix = "urn:uuid:"
     return if (trimmed.startsWith(prefix, ignoreCase = true)) trimmed.substring(prefix.length) else trimmed

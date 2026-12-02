@@ -59,6 +59,32 @@ class CalendarRowsTest {
         assertEquals(listOf(earlier, later), claimed["/dav/a.ics"])
     }
 
+    /** A parcel carries UTF-16, so the estimate a group is closed on counts every text character twice. */
+    @Test
+    fun `a resource's parcel cost counts its text twice, and a withheld copy not at all`() {
+        val small = event(description = "x".repeat(1_000))
+        val smallCost = parcelCost(small, parseResource(small))
+        assertEquals(2L * (small.length + "Lunch".length + 1_000) + 1024L, smallCost)
+
+        // Over the cap the copy is not written, so only the columns travel.
+        val large = event(description = "y".repeat(SOURCE_CAP_CHARS))
+        assertEquals(2L * ("Lunch".length + SOURCE_CAP_CHARS) + 1024L, parcelCost(large, parseResource(large)))
+    }
+
+    private fun event(description: String): String = listOf(
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Example//EN",
+        "BEGIN:VEVENT",
+        "UID:cost@example.org",
+        "DTSTAMP:20250101T120000Z",
+        "DTSTART:20250602T080000Z",
+        "SUMMARY:Lunch",
+        "DESCRIPTION:$description",
+        "END:VEVENT",
+        "END:VCALENDAR",
+    ).joinToString("\r\n", postfix = "\r\n")
+
     private fun row(id: Long, syncId: String? = null, originalSyncId: String? = null) =
         CalendarMapper.ExistingRow(
             id = id,
