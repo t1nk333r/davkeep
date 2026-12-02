@@ -1329,8 +1329,13 @@ class SettingsActivity : AppCompatActivity() {
                 prior == null -> importNew(store, entry, tally)
                 prior.baseUrl.isEmpty() -> fillIn(store, entry, tally)
                 else -> try {
-                    store.load(prior.androidAccount)
-                    tally.skipped += label
+                    val loaded = store.load(prior.androidAccount)
+                    val opens = { UiDependencies.clientCertificateStore(this).identity(prior.androidAccount) != null }
+                    if (loaded != null && certificateNeedsRepair(loaded, entry, opens)) {
+                        tally.replaceable += entry
+                    } else {
+                        tally.skipped += label
+                    }
                 } catch (e: CredentialsUnreadableException) {
                     tally.replaceable += entry
                 } catch (e: Exception) {
@@ -1644,3 +1649,17 @@ class SettingsActivity : AppCompatActivity() {
         const val KEY_PENDING_EXPORT = "pendingExport"
     }
 }
+
+/**
+ * True when a configured Account names an imported certificate that will not open and the file
+ * carries one: the Account is offered for replacing rather than left as it is.
+ *
+ * The record is written before the archive, so a restore that failed part way leaves an Account
+ * whose password and Headers load and whose certificate does not. Skipping it as configured would
+ * make the archive in the file the one copy that can never be put back. [opens] is asked last, and
+ * only for such an Account, because it decrypts the stored archive.
+ */
+internal fun certificateNeedsRepair(stored: DavAccount, entry: AccountExport.Entry, opens: () -> Boolean): Boolean =
+    stored.certificate is ClientCertificateSource.Imported &&
+        entry.importedCertificate != null &&
+        !opens()

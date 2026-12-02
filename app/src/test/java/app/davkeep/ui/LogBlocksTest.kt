@@ -76,6 +76,17 @@ class LogBlocksTest {
     }
 
     @Test
+    fun `runs that differ only in whether a certificate was offered do not fold`() {
+        val first = run(T0, "1", certificateOffered = false)
+        val second = run(T1, "2", certificateOffered = true)
+
+        val folded = LogLines.fold(LogLines.fold(emptyList(), first), second)
+
+        assertEquals(4, folded.size)
+        assertTrue(folded.map { LogLines.decode(it)!! }.all { it.repeats == null })
+    }
+
+    @Test
     fun `a stack frame's line number does not keep two runs apart, its class does`() {
         val first = run(T0, "1", cause = "NullPointerException at CalendarMapper:232")
         val moved = run(T1, "2", cause = "NullPointerException at CalendarMapper:240")
@@ -449,8 +460,9 @@ class LogBlocksTest {
         errorClass: ErrorClass? = ErrorClass.PROXY_REJECTED_CREDENTIALS,
         summary: String = "The proxy sent the request to its sign-in page.",
         cause: String? = null,
+        certificateOffered: Boolean? = null,
     ): List<String> = listOf(
-        entry(at, account = account, level = level, collectionId = "dav-1", summary = summary, errorClass = errorClass, httpStatus = 302, method = "REPORT", runId = runId, cause = cause),
+        entry(at, account = account, level = level, collectionId = "dav-1", summary = summary, errorClass = errorClass, httpStatus = 302, method = "REPORT", runId = runId, cause = cause, certificateOffered = certificateOffered),
         entry(at, account = account, level = level, summary = summary, runId = runId, end = SyncLog.Ending.FINISHED),
     ).map { LogLines.encode(it) }
 

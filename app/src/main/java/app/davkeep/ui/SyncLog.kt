@@ -854,6 +854,7 @@ internal fun blockFingerprint(entries: List<SyncLog.Entry>): String = buildStrin
             entry.davCondition,
             entry.firstBodyLine,
             entry.location,
+            entry.certificateOffered?.toString(),
             causeShape(entry.cause),
             entry.end?.key,
             entry.unchanged?.toString(),

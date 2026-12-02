@@ -31,6 +31,17 @@ class AccountExportTest {
     private val passphrase = "correct horse battery staple"
 
     @Test
+    fun `an Account whose imported certificate will not open is offered for repair from a file that carries one`() {
+        val archive = AccountExport.ImportedCertificate(archive = "MIIKbase64==", passphrase = "generated-passphrase")
+        val carried = AccountExport.Entry(IMPORTED_ACCOUNT, archive)
+
+        assertTrue(certificateNeedsRepair(IMPORTED_ACCOUNT, carried) { false })
+        assertFalse(certificateNeedsRepair(IMPORTED_ACCOUNT, carried) { true })
+        assertFalse(certificateNeedsRepair(IMPORTED_ACCOUNT, AccountExport.Entry(IMPORTED_ACCOUNT, null)) { false })
+        assertFalse(certificateNeedsRepair(KEYCHAIN_ACCOUNT, carried) { error("a KeyChain alias is never opened here") })
+    }
+
+    @Test
     fun `every field of every Account survives a round trip`() {
         val archive = AccountExport.ImportedCertificate(archive = "MIIKbase64==", passphrase = "generated-passphrase")
         val file = AccountExport.encode(
