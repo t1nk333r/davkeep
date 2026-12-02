@@ -13,8 +13,8 @@ import app.davkeep.error.SyncErrorClassifierImpl
  * Step U carries on after a refusal it can do nothing about and ends the Collection after a failure
  * the next request would meet too, and the difference between those two is this class: class 10 is
  * neither terminal nor retryable, so one refused body does not stop the run learning what the server
- * has and does not raise a notification. A read keeps the class it had, where a rewritten response
- * is the honest answer.
+ * has and does not raise a notification. A bare refusal of a read is the same class: only a web page
+ * in place of a DAV answer is read as something in between rewriting the response.
  */
 class RefusedWriteTest {
 
@@ -47,7 +47,12 @@ class RefusedWriteTest {
     }
 
     @Test
-    fun `a bare 403 on a read keeps the class it had`() {
-        assertEquals(ErrorClass.PROXY_INTERFERENCE, classifier.classify(evidence(status = 403, method = "PROPFIND")).errorClass)
+    fun `a bare 403 on a read is the server refusing it`() {
+        // Rule 4 catches a proxy's HTML page; a bare 403 is the server's own answer, and blaming a
+        // middlebox for it — terminal, at that — stopped the run on one Collection's permission.
+        val error = classifier.classify(evidence(status = 403, method = "PROPFIND"))
+
+        assertEquals(ErrorClass.METHOD_REFUSED, error.errorClass)
+        assertFalse(error.errorClass.terminal)
     }
 }

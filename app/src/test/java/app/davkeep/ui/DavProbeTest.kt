@@ -1,7 +1,9 @@
 package app.davkeep.ui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import app.davkeep.core.ErrorClass
 
@@ -10,9 +12,9 @@ import app.davkeep.core.ErrorClass
  *
  * The decision is a pure function of the response because the two redirects that are *not* followed
  * are the ones that matter: a login page would replace the credential rejection the classifier named
- * with a form, and another origin would receive the Account's Headers and Basic credentials, which
- * travel on every request this client sends. OkHttp is not built here — its Android artifact needs
- * `android.util.Log` — so the policy is exercised directly.
+ * with a form, and a request to another origin would be refused by the client's origin guard before
+ * it is sent, losing the redirect that was the readable answer. OkHttp is not built here (its Android
+ * artifact needs `android.util.Log`), so the policy is exercised directly.
  */
 class DavProbeTest {
 
@@ -57,6 +59,23 @@ class DavProbeTest {
                 0,
             ),
         )
+    }
+
+    @Test
+    fun `a redirect to the proxy's sign-in page on its team domain is not followed`() {
+        // The shape the phone logged: another host, the login path, and a signed token in the query.
+        val login = "https://team.cloudflareaccess.com/cdn-cgi/access/login/dav.invalid?kid=x&meta=eyJ"
+
+        assertNull(nextHop(url, 302, login, ErrorClass.PROXY_REJECTED_CREDENTIALS, 0))
+        // Read from the Location itself, so a reading that missed the class still does not follow it.
+        assertNull(nextHop(url, 302, login, ErrorClass.PROXY_INTERFERENCE, 0))
+    }
+
+    @Test
+    fun `the origin a hop is compared on is scheme, host and port`() {
+        assertTrue(sameOrigin(url, "https://dav.invalid/dav/"))
+        assertFalse(sameOrigin(url, "https://team.cloudflareaccess.com/cdn-cgi/access/login/dav.invalid"))
+        assertFalse(sameOrigin(url, "https://dav.invalid:8443/dav/"))
     }
 
     @Test

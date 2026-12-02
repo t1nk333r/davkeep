@@ -1,22 +1,15 @@
-DAVKeep syncs contacts and calendars from a CalDAV/CardDAV server into Android's
-own Contacts and Calendar apps — including servers that a normal client cannot
-reach, because they sit behind a gateway that demands more than a password.
+DAVKeep syncs contacts and calendars from a CalDAV or CardDAV server into Android's own Contacts and Calendar apps. It also reaches servers that a normal client cannot, because they sit behind a proxy or gateway that asks for more than a password.
 
-Per account, DAVKeep can send:
+For each account, DAVKeep can send:
 
-* arbitrary HTTP headers, for a proxy that wants an authorization header, a
-  Cloudflare Access service token, or any other header your gateway requires
-* a client certificate (mTLS), chosen from the Android key store, for a server
-  that asks for one during the TLS handshake
+* HTTP headers of your choice, such as a Cloudflare Access service token or any other header your proxy requires
+* a client certificate (mTLS), chosen from the Android KeyChain or imported from a .p12 file
+* a username and password, alone or together with either of the above
 
-Everything else is an ordinary DAV client: discovery of the collections an
-account can see, two-way sync of contacts and events, per-collection control of
-what syncs, and per-collection control of whether edits made on the phone are
-sent back to the server. Sending edits is off until you turn it on, one
-collection at a time, so a server can never be written to by accident.
+DAVKeep finds the address books and calendars an account can see, and you choose which ones to sync. Every collection starts read-only. When you turn on sending edits for a collection, DAVKeep sends the changes you make on this phone to the server. If the server changed the same item first, the server's version wins.
 
-What DAVKeep does not do: no ads, no analytics, no crash reporting, no account
-of ours, no update check. It talks to the servers you configure and to nothing
-else. Credentials and certificates stay on the device.
+When a sync fails, DAVKeep says what happened: the HTTP status, the first line of the server's answer, and whether it sent the client certificate. The log never stores header values, passwords or tokens.
+
+DAVKeep has no ads, no analytics, no crash reporting, no account of its own and no update check. It talks only to the servers you set up. Credentials and certificates stay on your phone.
 
 Free software, GPL-3.0-or-later.

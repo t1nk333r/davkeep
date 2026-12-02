@@ -95,6 +95,23 @@ class MembersTest {
         assertTrue(members.completed)
     }
 
+    /**
+     * A page the server promised and then would not serve: the clear before asking for it must not
+     * leave the listing reading as complete, or the members on the pages never sent look deleted.
+     */
+    @Test
+    fun `a listing marked truncated stays incomplete once completed`() {
+        val members = Members()
+        members.add(member("https://dav.example/books/main/a.vcf"))
+        members.add(truncation())
+        members.clearTruncated()
+        members.markTruncated()
+        members.markCompleted()
+
+        assertTrue(members.truncated)
+        assertFalse(members.completed)
+    }
+
     private fun member(href: String) =
         response(href, HttpStatusCode.OK, relation = Response.HrefRelation.MEMBER)
 

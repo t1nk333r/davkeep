@@ -68,6 +68,14 @@ internal data class ParsedEvent(
     val transparency: Transparency?,
     val reminders: List<ParsedReminder>,
     val attendees: List<ParsedAttendee>,
+    /**
+     * The `ORGANIZER`'s address, `mailto:` removed, or null when the component names none. A
+     * component with an organiser is a meeting, and the phone never knows whether its own user is
+     * the one who organised it.
+     */
+    val organizer: String? = null,
+    /** The organiser's `CN`, when it has one. */
+    val organizerName: String? = null,
 )
 
 internal data class ParsedResource(
@@ -275,6 +283,8 @@ internal fun VEvent.toParsedEvent(): ParsedEvent {
         },
         reminders = getAlarms().mapNotNull { it.toParsedReminder() },
         attendees = getProperties<Property>(Property.ATTENDEE).mapNotNull { it.toParsedAttendee() },
+        organizer = organizerAddress(),
+        organizerName = getProperty<Property>(Property.ORGANIZER).orElse(null)?.parameter(Parameter.CN),
     )
 }
 
@@ -300,9 +310,7 @@ internal fun VAlarm.toParsedReminder(): ParsedReminder? {
 }
 
 private fun Property.toParsedAttendee(): ParsedAttendee? {
-    val raw = propertyText(this) ?: return null
-    val email = raw.trim().removePrefix("mailto:").removePrefix("MAILTO:").trim()
-    if (email.isEmpty()) return null
+    val email = mailAddress(this) ?: return null
     return ParsedAttendee(
         email = email,
         name = parameter(Parameter.CN),
@@ -310,6 +318,33 @@ private fun Property.toParsedAttendee(): ParsedAttendee? {
         cutype = parameter(Parameter.CUTYPE)?.uppercase(),
         partstat = parameter(Parameter.PARTSTAT)?.uppercase(),
     )
+}
+
+/**
+ * The component's `ORGANIZER` address, or null when it names none or names it with an empty value.
+ *
+ * The one reading of an organiser that both the read path and the upload use, so that an event the
+ * Calendar app was told is the user's own is never refused on upload as a meeting.
+ */
+internal fun VEvent.organizerAddress(): String? =
+    getProperty<Property>(Property.ORGANIZER).orElse(null)?.let { mailAddress(it) }
+
+/**
+ * The organiser that makes the whole resource a meeting: the master's, or else the first override's
+ * that names one. Null when no component names one.
+ *
+ * A meeting is decided once per resource and not per component, because the upload refuses an edit
+ * to any part of a resource with an organiser anywhere in it. A master row written as the user's own
+ * while one of its overrides names an organiser would be offered for editing and then undone.
+ */
+internal val ParsedResource.meetingOrganizer: String?
+    get() = master?.organizer ?: overrides.firstNotNullOfOrNull { it.organizer }
+
+/** A `CAL-ADDRESS` value with its `mailto:` scheme removed, in any case, or null when it is empty. */
+private fun mailAddress(property: Property): String? {
+    val raw = propertyText(property)?.trim() ?: return null
+    val address = if (raw.startsWith("mailto:", ignoreCase = true)) raw.substring("mailto:".length) else raw
+    return address.trim().takeIf { it.isNotEmpty() }
 }
 
 // ---------------------------------------------------------------- ical4j accessors

@@ -6,6 +6,8 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import app.davkeep.core.ErrorClass
+import app.davkeep.sync.RunEnd
+import app.davkeep.sync.RunKind
 import app.davkeep.sync.SyncDeferralRecorder
 import app.davkeep.sync.SyncPreferences
 
@@ -27,10 +29,15 @@ internal enum class AccountStatus { OK, PARTIAL, FAILED, NEVER_SYNCED }
  * [status] and [summary] are the sync engine's per-run rollup, which knows about a terminal class
  * that stopped the run and about a failure that never reached a Collection. They are kept per
  * authority because the two authorities run separately and each is entitled to its own answer.
+ *
+ * [lastSuccessAt] is when a run of this authority last went to the end and synced at least one
+ * Collection, OK or Partial. It is what "Last synced" means; the account's [AccountReport.lastSyncAt]
+ * is only when a run was last tried. Null when no such run is recorded.
  */
 internal data class AuthorityReport(
     val status: AccountStatus,
     val summary: String? = null,
+    val lastSuccessAt: Long? = null,
 )
 
 /**
@@ -86,7 +93,51 @@ internal data class AccountReport(
             .maxByOrNull { it.status.severity }
             ?.summary
             ?: authorities.values.mapNotNull { it.summary }.firstOrNull()
-            ?: summary
+            // The top-level summary is the last run's, whichever authority ran it, so it speaks only
+            // for a record from before the per-authority verdicts existed.
+            ?: summary.takeIf { authorities.isEmpty() }
+
+    /**
+     * When every one of [authorities] that has reported last synced, which is the oldest of their
+     * successes: "Last synced 3 hours ago" must not borrow a calendar's success for contacts that
+     * have been failing all day.
+     *
+     * An authority with no record has not run yet and says nothing either way. One that has run and
+     * never succeeded makes the answer null, and so does a set where none has reported.
+     */
+    fun lastSuccessAt(authorities: Set<String>): Long? {
+        val reported = authorities.mapNotNull { this.authorities[it] }
+        if (reported.isEmpty()) return null
+        val successes = reported.map { it.lastSuccessAt ?: return null }
+        return successes.minOrNull()
+    }
+
+    /**
+     * The record without the Collections that are no longer in [ids], because they are gone from
+     * the Account or no longer selected: a verdict about a Collection the user turned off is not one
+     * the card should still show.
+     */
+    fun withCollections(ids: Set<String>): AccountReport =
+        copy(collections = collections.filter { it.collectionId in ids })
+
+    /**
+     * The record without the verdicts of authorities that are not in [keep], because nothing is
+     * selected for them any more and no run of theirs will come to replace what they last said.
+     *
+     * The top-level status and summary are the last run's, whichever authority that was, so once a
+     * record has per-authority verdicts they are rebuilt from the ones that are left. A record from
+     * before those verdicts existed has nothing to filter and is returned as it is.
+     */
+    fun withAuthorities(keep: Set<String>): AccountReport {
+        if (authorities.isEmpty()) return this
+        val kept = authorities.filterKeys { it in keep }
+        if (kept.size == authorities.size) return this
+        return copy(
+            authorities = kept,
+            status = kept.values.maxByOrNull { it.status.severity }?.status ?: AccountStatus.NEVER_SYNCED,
+            summary = null,
+        )
+    }
 }
 
 /**
@@ -142,7 +193,8 @@ internal class SyncStatusStore(context: Context) : SyncDeferralRecorder {
         status: AccountStatus,
         summary: String?,
         collections: List<CollectionReport>,
-        automatic: Boolean,
+        kind: RunKind,
+        end: RunEnd = RunEnd.Finished,
     ) {
         update(account) { previous ->
             mergeRun(
@@ -152,7 +204,8 @@ internal class SyncStatusStore(context: Context) : SyncDeferralRecorder {
                 status = status,
                 summary = summary,
                 collections = collections,
-                automatic = automatic,
+                kind = kind,
+                end = end,
                 intervalSeconds = intervalSeconds(account),
             )
         }
@@ -184,11 +237,27 @@ internal class SyncStatusStore(context: Context) : SyncDeferralRecorder {
      * Account rather than outliving it.
      */
     fun dismissBatteryPrompt(account: Account) {
-        read(account)?.let { write(account, it.copy(batteryPromptDismissed = true)) }
+        // Under the same lock as a run's write, so a run finishing meanwhile cannot undo the answer;
+        // and only onto a record that exists, since there is no prompt without evidence.
+        update(account) { previous -> previous?.copy(batteryPromptDismissed = true) }
     }
 
     fun clear(account: Account) {
         manager.setUserData(account, KEY, null)
+    }
+
+    /**
+     * Drops [authority]'s verdict, for an authority that no longer has anything selected. Writes
+     * nothing when there is none to drop.
+     */
+    fun forgetAuthority(account: Account, authority: String) {
+        update(account) { previous ->
+            if (previous == null || authority !in previous.authorities) {
+                previous
+            } else {
+                previous.withAuthorities(previous.authorities.keys - authority)
+            }
+        }
     }
 
     /**
@@ -201,10 +270,14 @@ internal class SyncStatusStore(context: Context) : SyncDeferralRecorder {
      *
      * The merge runs inside the lock rather than before it: reading, merging and writing are one
      * decision, and splitting them is how the second writer overwrites the first.
+     *
+     * A merge that returns null, or the record it was given, writes nothing.
      */
-    private fun update(account: Account, merge: (AccountReport?) -> AccountReport) {
+    private fun update(account: Account, merge: (AccountReport?) -> AccountReport?) {
         synchronized(LOCK) {
-            write(account, merge(read(account)))
+            val previous = read(account)
+            val next = merge(previous) ?: return
+            if (next !== previous) write(account, next)
         }
     }
 
@@ -244,6 +317,7 @@ internal object AccountReportJson {
     private const val KEY_LAST_AUTOMATIC = "lastAutomaticAt"
     private const val KEY_MISSED_SLOTS = "missedSlots"
     private const val KEY_BATTERY_DISMISSED = "batteryPromptDismissed"
+    private const val KEY_LAST_SUCCESS = "lastSuccessAt"
 
     fun encode(report: AccountReport): String {
         val collections = JSONArray()
@@ -278,6 +352,7 @@ internal object AccountReportJson {
                                 JSONObject().apply {
                                     put(KEY_STATUS, verdict.status.name)
                                     verdict.summary?.let { put(KEY_SUMMARY, it) }
+                                    verdict.lastSuccessAt?.let { put(KEY_LAST_SUCCESS, it) }
                                 },
                             )
                         }
@@ -287,27 +362,36 @@ internal object AccountReportJson {
         }.toString()
     }
 
+    /**
+     * A record another build wrote, read for what this one understands.
+     *
+     * One Collection entry this build cannot read is dropped on its own rather than taking the
+     * record with it; an error class it does not know reads as none, and a status it does not know
+     * reads as not synced yet while the time of the last try is kept.
+     */
     fun decode(raw: String): AccountReport {
         val root = JSONObject(raw)
         val collections = root.optJSONArray(KEY_COLLECTIONS) ?: JSONArray()
         val entries = ArrayList<CollectionReport>(collections.length())
         for (index in 0 until collections.length()) {
-            val entry = collections.getJSONObject(index)
-            entries += CollectionReport(
-                collectionId = entry.getString(KEY_COLLECTION_ID),
-                outcome = CollectionOutcome.valueOf(entry.getString(KEY_OUTCOME)),
-                errorClass = entry.optString(KEY_ERROR_CLASS).takeIf { it.isNotEmpty() }
-                    ?.let { ErrorClass.valueOf(it) },
-                summary = entry.optString(KEY_SUMMARY).takeIf { it.isNotEmpty() },
-            )
+            runCatching {
+                val entry = collections.getJSONObject(index)
+                collectionReportOf(
+                    id = entry.optString(KEY_COLLECTION_ID),
+                    outcome = entry.optString(KEY_OUTCOME),
+                    errorClass = entry.optString(KEY_ERROR_CLASS),
+                    summary = entry.optString(KEY_SUMMARY),
+                )
+            }.getOrNull()?.let { entries += it }
         }
+        val lastSyncAt = root.optLong(KEY_LAST_SYNC)
         return AccountReport(
-            status = AccountStatus.valueOf(root.getString(KEY_STATUS)),
-            lastSyncAt = root.optLong(KEY_LAST_SYNC),
+            status = statusOf(root.optString(KEY_STATUS)) ?: AccountStatus.NEVER_SYNCED,
+            lastSyncAt = lastSyncAt,
             collections = entries,
             summary = root.optString(KEY_SUMMARY).takeIf { it.isNotEmpty() },
             deferred = root.optBoolean(KEY_DEFERRED, false),
-            authorities = decodeAuthorities(root.optJSONObject(KEY_AUTHORITIES)),
+            authorities = decodeAuthorities(root.optJSONObject(KEY_AUTHORITIES), lastSyncAt),
             // Absent in a record written before §8's evidence existed, and absent means none: the
             // Account simply has nothing recorded about the schedule yet, which is not a missed slot.
             lastAutomaticAt = root.optLong(KEY_LAST_AUTOMATIC),
@@ -321,19 +405,52 @@ internal object AccountReportJson {
      * an error: the top-level fields it does have remain the fallback the card renders until each
      * authority reports once.
      */
-    private fun decodeAuthorities(raw: JSONObject?): Map<String, AuthorityReport> {
+    private fun decodeAuthorities(raw: JSONObject?, lastSyncAt: Long): Map<String, AuthorityReport> {
         if (raw == null) return emptyMap()
         val decoded = LinkedHashMap<String, AuthorityReport>(raw.length())
         raw.keys().forEach { authority ->
             val entry = raw.optJSONObject(authority) ?: return@forEach
-            val status = runCatching { AccountStatus.valueOf(entry.getString(KEY_STATUS)) }
-                .getOrNull() ?: return@forEach
-            decoded[authority] = AuthorityReport(
-                status = status,
-                summary = entry.optString(KEY_SUMMARY).takeIf { it.isNotEmpty() },
-            )
+            decoded[authority] = authorityReportOf(
+                status = entry.optString(KEY_STATUS),
+                summary = entry.optString(KEY_SUMMARY),
+                lastSuccessAt = entry.optLong(KEY_LAST_SUCCESS, 0L),
+                lastSyncAt = lastSyncAt,
+            ) ?: return@forEach
         }
         return decoded
+    }
+
+    /** A status this build does not know, or none, is null; the caller decides what that means. */
+    fun statusOf(name: String?): AccountStatus? = AccountStatus.entries.firstOrNull { it.name == name }
+
+    /**
+     * One stored Collection entry, or null when it names no Collection or an outcome this build does
+     * not know. An error class this build does not know reads as none; the entry is kept for the rest.
+     * Empty strings are what org.json hands back for an absent field, and mean absent here.
+     */
+    fun collectionReportOf(id: String?, outcome: String?, errorClass: String?, summary: String?): CollectionReport? {
+        val collectionId = id?.takeIf { it.isNotEmpty() } ?: return null
+        val known = CollectionOutcome.entries.firstOrNull { it.name == outcome } ?: return null
+        return CollectionReport(
+            collectionId = collectionId,
+            outcome = known,
+            errorClass = ErrorClass.entries.firstOrNull { it.name == errorClass },
+            summary = summary?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    /**
+     * One authority's stored verdict, or null for a status this build does not know. A verdict
+     * written before [AuthorityReport.lastSuccessAt] existed has none (zero); when it says OK or
+     * Partial, its run succeeded, and the record's last try is the closest time there is.
+     */
+    fun authorityReportOf(status: String?, summary: String?, lastSuccessAt: Long, lastSyncAt: Long): AuthorityReport? {
+        val known = statusOf(status) ?: return null
+        return AuthorityReport(
+            status = known,
+            summary = summary?.takeIf { it.isNotEmpty() },
+            lastSuccessAt = lastSuccessAt.takeIf { it > 0L } ?: lastSyncAt.takeIf { it > 0L && known.succeeded },
+        )
     }
 }
 
@@ -360,13 +477,22 @@ internal fun mergeCollectionReports(
     return byId.values.toList()
 }
 
+/** OK and Partial are runs that synced something; the others are not. */
+internal val AccountStatus.succeeded: Boolean
+    get() = this == AccountStatus.OK || this == AccountStatus.PARTIAL
+
 /**
  * The record after one run.
  *
- * §8's missed-slot evidence is decided here, and only from **automatic** runs: a manual run happens
- * whenever the user asks, so it is neither evidence that the schedule fired nor evidence that it did
- * not. It leaves the last automatic time and the count exactly as they were, which is what keeps a
- * "Sync now" between two missed slots from being read as the schedule recovering.
+ * §8's missed-slot evidence is decided here, and only from **scheduled** runs: a manual run happens
+ * whenever the user asks and an upload run whenever a provider goes dirty, so neither is evidence
+ * that the schedule fired nor that it did not. They leave the last automatic time and the count
+ * exactly as they were, which is what keeps a "Sync now" between two missed slots from being read
+ * as the schedule recovering.
+ *
+ * A cancelled run says nothing about the server or the schedule, so it returns [previous] as it was
+ * and nothing is written. [AuthorityReport.lastSuccessAt] moves only for a run that went to the end
+ * and synced at least one Collection.
  */
 internal fun mergeRun(
     previous: AccountReport?,
@@ -375,16 +501,35 @@ internal fun mergeRun(
     status: AccountStatus,
     summary: String?,
     collections: List<CollectionReport>,
-    automatic: Boolean,
+    kind: RunKind,
+    end: RunEnd = RunEnd.Finished,
+    intervalSeconds: Long,
+): AccountReport? {
+    if (end == RunEnd.Cancelled) return previous
+    val scheduled = kind == RunKind.SCHEDULED
+    val synced = end == RunEnd.Finished && status.succeeded && collections.isNotEmpty()
+    val lastSuccessAt = if (synced) atMillis else previous?.authorities?.get(authority)?.lastSuccessAt
+    return mergedRun(previous, authority, atMillis, status, summary, collections, scheduled, lastSuccessAt, intervalSeconds)
+}
+
+private fun mergedRun(
+    previous: AccountReport?,
+    authority: String,
+    atMillis: Long,
+    status: AccountStatus,
+    summary: String?,
+    collections: List<CollectionReport>,
+    scheduled: Boolean,
+    lastSuccessAt: Long?,
     intervalSeconds: Long,
 ): AccountReport = AccountReport(
     status = status,
     lastSyncAt = atMillis,
     collections = mergeCollectionReports(previous?.collections.orEmpty(), collections),
     summary = summary,
-    authorities = previous?.authorities.orEmpty() + (authority to AuthorityReport(status, summary)),
-    lastAutomaticAt = if (automatic) atMillis else previous?.lastAutomaticAt ?: 0L,
-    missedSlots = if (automatic) {
+    authorities = previous?.authorities.orEmpty() + (authority to AuthorityReport(status, summary, lastSuccessAt)),
+    lastAutomaticAt = if (scheduled) atMillis else previous?.lastAutomaticAt ?: 0L,
+    missedSlots = if (scheduled) {
         missedSlotsAfter(
             previousAutomaticAt = previous?.lastAutomaticAt ?: 0L,
             automaticAt = atMillis,

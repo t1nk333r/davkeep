@@ -227,13 +227,149 @@ class CalendarSerializeTest {
         assertEquals(1, parseCalendar(written).getComponents<VEvent>(Component.VEVENT).size)
     }
 
-    /** Nothing of the phone's is sent for a resource whose rows do not represent it. */
+    /** Nothing of the phone's is sent for a resource whose rows do not represent it, and the run says why. */
     @Test
-    fun `a resource with no stored copy, an oversized one and a meeting are all held`() {
+    fun `a resource whose rows do not represent it is held with its reason`() {
         val rows = rowsOf(SOURCE)
-        assertTrue(serializeResource(rows.copy(source = null), NOW, ZONE) is Serialized.Held)
-        assertTrue(serializeResource(rows.copy(oversize = true), NOW, ZONE) is Serialized.Held)
-        assertTrue(serializeResource(rowsOf(MEETING), NOW, ZONE) is Serialized.Held)
+        assertEquals(Serialized.Held(HoldReason.NO_STORED_COPY), serializeResource(rows.copy(source = null), NOW, ZONE))
+        assertEquals(Serialized.Held(HoldReason.OVERSIZE), serializeResource(rows.copy(oversize = true), NOW, ZONE))
+        assertEquals(
+            Serialized.Held(HoldReason.UNREADABLE_COPY),
+            serializeResource(rows.copy(source = "this is not iCalendar"), NOW, ZONE),
+        )
+        assertEquals(Serialized.Held(HoldReason.SHARED_FILE), serializeResource(rows.copy(source = SHARED), NOW, ZONE))
+        assertEquals(Serialized.Held(HoldReason.NO_ITEM), serializeResource(rows.copy(source = NO_EVENT), NOW, ZONE))
+        val created = rows.copy(key = null, source = null, master = rows.master.copy(values = rows.master.values.copy(dtStart = null)))
+        assertEquals(Serialized.Held(HoldReason.NEW_WITHOUT_START), serializeResource(created, NOW, ZONE))
+    }
+
+    /** A meeting nobody touched says what the server holds, so step U acknowledges it without a request. */
+    @Test
+    fun `an untouched meeting is unchanged`() {
+        assertTrue(serialized(rowsOf(MEETING)).unchanged)
+    }
+
+    /** A reminder is the user's own and invites nobody, so it is the one edit a meeting may send. */
+    @Test
+    fun `a reminder-only change to a meeting is written`() {
+        val rows = rowsOf(MEETING)
+        val reminded = rows.copy(master = rows.master.copy(reminders = listOf(ReminderRow(15, AlarmMethod.ALERT))))
+
+        val result = serialized(reminded)
+
+        assertFalse(result.unchanged)
+        assertEquals(1, events(result.text).single().getAlarms().size)
+        // The invitation itself goes back exactly as the organiser wrote it.
+        assertTrue(flatten(result.text).contains("VEVENT/SUMMARY=Jour fixe"))
+    }
+
+    @Test
+    fun `a title change to a meeting is refused`() {
+        assertEquals(Serialized.Refused, serializeResource(rowsOf(MEETING).withTitle("Mein Termin"), NOW, ZONE))
+    }
+
+    /**
+     * One organiser anywhere in the resource makes all of it a meeting, for the rows and for the
+     * upload alike. A master row written as the user's own would be offered for editing and then
+     * have every edit undone.
+     */
+    @Test
+    fun `an organiser on an override alone makes the whole resource a meeting`() {
+        assertEquals("ada@example.org", parseResource(OVERRIDE_MEETING).meetingOrganizer)
+        assertNull(parseResource(UTC_SOURCE).meetingOrganizer)
+        assertEquals(Serialized.Refused, serializeResource(rowsOf(OVERRIDE_MEETING).withTitle("Mein Termin"), NOW, ZONE))
+    }
+
+    /** Some exporters write an event with no UID. An update patches that copy and invents none. */
+    @Test
+    fun `an update to an event without a UID is written and gains none`() {
+        val written = written(rowsOf(NO_UID, uid = "").withTitle("Abendessen"))
+
+        val event = events(written).single()
+        assertEquals("Abendessen", event.getProperty<Property>(Property.SUMMARY).get().value)
+        assertFalse(event.getProperty<Property>(Property.UID).isPresent)
+    }
+
+    /** A reminder added beside the source's alarm loses nothing, so it must not say it did. */
+    @Test
+    fun `a new reminder is not reported as a rebuilt one`() {
+        val rows = rowsOf(SOURCE)
+        val added = rows.copy(master = rows.master.copy(reminders = rows.master.reminders + ReminderRow(30, AlarmMethod.ALERT)))
+
+        val result = serialized(added)
+
+        assertFalse(result.notes.any { it.contains("rebuilt") })
+        // The shaped alarm the row still matches is kept as the server wrote it.
+        assertTrue(flatten(result.text).contains("VEVENT/VALARM/REPEAT=2"))
+    }
+
+    /** Replacing an alarm that had `REPEAT` and `RELATED=END` with a plain one is a loss, and it is said. */
+    @Test
+    fun `a shaped alarm replaced by a plain one is reported`() {
+        val rows = rowsOf(SOURCE)
+        val moved = rows.copy(master = rows.master.copy(reminders = listOf(ReminderRow(30, AlarmMethod.ALERT))))
+
+        val result = serialized(moved)
+
+        assertEquals(1, result.notes.count { it.contains("rebuilt") })
+        assertFalse(flatten(result.text).contains("VEVENT/VALARM/REPEAT=2"))
+    }
+
+    /** RFC 5545 §3.6.6: an alarm the phone writes carries what a strict server requires of it. */
+    @Test
+    fun `a written alarm carries a description, and an email alarm a summary`() {
+        val rows = createdRows(title = "Kaffee", reminders = listOf(ReminderRow(10, AlarmMethod.EMAIL)))
+        val alarm = events(written(rows)).single().getAlarms().single()
+        assertEquals("EMAIL", alarm.getProperty<Property>(Property.ACTION).get().value)
+        assertEquals("Kaffee", alarm.getProperty<Property>(Property.DESCRIPTION).get().value)
+        assertEquals("Kaffee", alarm.getProperty<Property>(Property.SUMMARY).get().value)
+        // No address is known for the user, so none is invented.
+        assertFalse(alarm.getProperty<Property>(Property.ATTENDEE).isPresent)
+
+        val untitled = createdRows(title = null, reminders = listOf(ReminderRow(10, AlarmMethod.ALERT)))
+        val display = events(written(untitled)).single().getAlarms().single()
+        assertEquals("Reminder", display.getProperty<Property>(Property.DESCRIPTION).get().value)
+    }
+
+    /** The read path writes CONFIRMED onto an updated row whose source has no STATUS. */
+    @Test
+    fun `a CONFIRMED row on a source without STATUS is unchanged`() {
+        val rows = rowsOf(UTC_SOURCE)
+        val confirmed = rows.copy(master = rows.master.copy(values = rows.master.values.copy(status = EventStatus.CONFIRMED)))
+
+        val result = serialized(confirmed)
+
+        assertTrue(result.unchanged)
+        assertFalse(flatten(result.text).any { it.startsWith("VEVENT/STATUS=") })
+    }
+
+    @Test
+    fun `a TENTATIVE row on a source without STATUS writes the status`() {
+        val rows = rowsOf(UTC_SOURCE)
+        val tentative = rows.copy(master = rows.master.copy(values = rows.master.values.copy(status = EventStatus.TENTATIVE)))
+
+        val result = serialized(tentative)
+
+        assertFalse(result.unchanged)
+        assertTrue(flatten(result.text).contains("VEVENT/STATUS=TENTATIVE"))
+    }
+
+    @Test
+    fun `a row with no status on a CONFIRMED source is unchanged`() {
+        val confirmedSource = UTC_SOURCE.replace("SUMMARY:Lunch\r\n", "SUMMARY:Lunch\r\nSTATUS:CONFIRMED\r\n")
+        val rows = rowsOf(confirmedSource)
+        val bare = rows.copy(master = rows.master.copy(values = rows.master.values.copy(status = null)))
+
+        assertTrue(serialized(bare).unchanged)
+    }
+
+    /** The provider cannot read `P1W` on an all-day row, so the column holds days, and that is no edit. */
+    @Test
+    fun `an untouched all-day master stated in weeks is unchanged`() {
+        val rows = rowsOf(ALL_DAY_WEEKLY)
+
+        assertEquals("P7D", rows.master.values.duration)
+        assertTrue(serialized(rows).unchanged)
     }
 
     @Test
@@ -298,6 +434,38 @@ class CalendarSerializeTest {
 
     private fun serialized(rows: ResourceRows): Serialized.Written =
         serializeResource(rows, NOW, ZONE) as? Serialized.Written ?: error("held: $rows")
+
+    /** An event the phone created, with one hour from [CREATED_START] and the given reminders. */
+    private fun createdRows(title: String?, reminders: List<ReminderRow>): ResourceRows = ResourceRows(
+        key = null,
+        uid = "4d6b0f9e-6d1f-4d5b-9a5e-2a2b8b3c1d21",
+        source = null,
+        oversize = false,
+        master = EventRow(
+            id = 1,
+            originalInstanceTime = null,
+            originalAllDay = false,
+            deleted = false,
+            values = EventValues(
+                dtStart = CREATED_START,
+                dtEnd = CREATED_START + 3_600_000L,
+                duration = null,
+                allDay = false,
+                eventTimeZone = "Europe/Berlin",
+                eventEndTimeZone = null,
+                title = title,
+                description = null,
+                location = null,
+                rrule = null,
+                rdate = null,
+                exdate = null,
+                status = null,
+                transparency = null,
+            ),
+            reminders = reminders,
+        ),
+        overrides = emptyList(),
+    )
 
     private fun ResourceRows.withTitle(title: String): ResourceRows =
         copy(master = master.copy(values = master.values.copy(title = title)))
@@ -409,7 +577,61 @@ class CalendarSerializeTest {
             "END:VCALENDAR",
         ).joinToString("\r\n", postfix = "\r\n")
 
-        /** A meeting: the app cannot tell whether the user is the organiser, so it sends nothing. */
+        val CREATED_START: Long = Instant.parse("2026-10-03T07:00:00Z").toEpochMilli()
+
+        /** Two events in one file: a single href cannot address both, so nothing is sent for it. */
+        val SHARED = listOf(
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Nextcloud//NONSGML Calendar//EN",
+            "BEGIN:VEVENT",
+            "UID:$UID",
+            "DTSTAMP:20250101T120000Z",
+            "DTSTART:20250602T080000Z",
+            "SUMMARY:One",
+            "END:VEVENT",
+            "BEGIN:VEVENT",
+            "UID:other@example.org",
+            "DTSTAMP:20250101T120000Z",
+            "DTSTART:20250603T080000Z",
+            "SUMMARY:Two",
+            "END:VEVENT",
+            "END:VCALENDAR",
+        ).joinToString("\r\n", postfix = "\r\n")
+
+        /** A calendar object with no event in it at all. */
+        val NO_EVENT = listOf(
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Nextcloud//NONSGML Calendar//EN",
+            "BEGIN:VTODO",
+            "UID:$UID",
+            "DTSTAMP:20250101T120000Z",
+            "SUMMARY:Einkaufen",
+            "END:VTODO",
+            "END:VCALENDAR",
+        ).joinToString("\r\n", postfix = "\r\n")
+
+        /** An all-day series whose length is stated in weeks, which the provider cannot parse. */
+        val ALL_DAY_WEEKLY = listOf(
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Nextcloud//NONSGML Calendar//EN",
+            "BEGIN:VEVENT",
+            "UID:$UID",
+            "DTSTAMP:20250101T120000Z",
+            "DTSTART;VALUE=DATE:20250602",
+            "DURATION:P1W",
+            "RRULE:FREQ=MONTHLY",
+            "SUMMARY:Urlaub",
+            "END:VEVENT",
+            "END:VCALENDAR",
+        ).joinToString("\r\n", postfix = "\r\n")
+
+        /**
+         * A meeting: the app cannot tell whether the user is the organiser, so it sends nothing but a
+         * reminder the user set.
+         */
         val MEETING = listOf(
             "BEGIN:VCALENDAR",
             "VERSION:2.0",
@@ -421,6 +643,45 @@ class CalendarSerializeTest {
             "DTEND:20250602T090000Z",
             "SUMMARY:Jour fixe",
             "ORGANIZER;CN=Ada:mailto:ada@example.org",
+            "END:VEVENT",
+            "END:VCALENDAR",
+        ).joinToString("\r\n", postfix = "\r\n")
+
+        /** A series whose master names no organiser and whose one override does. */
+        val OVERRIDE_MEETING = listOf(
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Nextcloud//NONSGML Calendar//EN",
+            "BEGIN:VEVENT",
+            "UID:$UID",
+            "DTSTAMP:20250101T120000Z",
+            "DTSTART:20250602T080000Z",
+            "DTEND:20250602T090000Z",
+            "RRULE:FREQ=WEEKLY;COUNT=4",
+            "SUMMARY:Jour fixe",
+            "END:VEVENT",
+            "BEGIN:VEVENT",
+            "UID:$UID",
+            "DTSTAMP:20250101T120000Z",
+            "RECURRENCE-ID:20250609T080000Z",
+            "DTSTART:20250609T100000Z",
+            "DTEND:20250609T110000Z",
+            "SUMMARY:Jour fixe",
+            "ORGANIZER;CN=Ada:mailto:ada@example.org",
+            "END:VEVENT",
+            "END:VCALENDAR",
+        ).joinToString("\r\n", postfix = "\r\n")
+
+        /** An event a legacy exporter wrote without a UID. */
+        val NO_UID = listOf(
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Legacy//EN",
+            "BEGIN:VEVENT",
+            "DTSTAMP:20250101T120000Z",
+            "DTSTART:20250602T080000Z",
+            "DTEND:20250602T090000Z",
+            "SUMMARY:Lunch",
             "END:VEVENT",
             "END:VCALENDAR",
         ).joinToString("\r\n", postfix = "\r\n")

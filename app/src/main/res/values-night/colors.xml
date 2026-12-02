@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The log's level colours on a dark surface. See values/colors.xml for what they mean. -->
+<resources>
+
+    <color name="level_error">#F85149</color>
+    <color name="level_warn">#E3B341</color>
+    <color name="level_info">#3FB950</color>
+
+</resources>

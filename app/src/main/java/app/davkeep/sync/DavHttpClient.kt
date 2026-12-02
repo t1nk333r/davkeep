@@ -6,16 +6,8 @@ import io.ktor.client.plugins.HttpTimeout
 import okhttp3.Interceptor
 import app.davkeep.core.DavHttpClient
 import app.davkeep.core.ResponseEvidence
+import app.davkeep.error.isProxyLoginRedirect
 import app.davkeep.net.ResponseEvidenceRecorder
-
-/**
- * The proxy's login path, the one §5 rule 2 names.
- *
- * It appears in this file only to choose *which* of two observed exchanges to report: one
- * [ResponseEvidence] carries one status, so both of them cannot be handed over at once. What that
- * status means stays the classifier's decision.
- */
-private const val ACCESS_LOGIN_PATH = "/cdn-cgi/access/login"
 
 /**
  * One sync run's HTTP access to an Account.
@@ -35,24 +27,11 @@ internal class DavHttpSession(
     val client: HttpClient,
     private val recorder: ResponseEvidenceRecorder,
 ) {
-    /**
-     * Evidence of the exchange to report for a failure, or null while none has been answered.
-     *
-     * A redirect to the proxy's login endpoint wins over the hop that followed it. dav4jvm follows a
-     * 3xx by issuing another request, so the decisive `3xx` + `Location` is overwritten by whatever
-     * the login page answered — and §5 rule 2, the class that says "your token is wrong or expired",
-     * could never match. Classifying the follow-up instead would report a login page as
-     * PROXY_INTERFERENCE: terminal either way, but the wrong cause shown to the user.
-     */
+    /** Evidence of the exchange to report for a failure, or null while none has been answered. */
     val lastExchange: ResponseEvidence?
-        get() {
-            val redirect = recorder.redirect
-            if (redirect != null && redirect.locationHeader?.contains(ACCESS_LOGIN_PATH, ignoreCase = true) == true)
-                return redirect
-            return recorder.last
-        }
+        get() = reportable(recorder.redirect, recorder.last)
 
-    /** Read live: a handshake later in the run is what answers "was a certificate offered". */
+    /** Read live: a handshake later in the run is what answers "was a certificate presented". */
     val certificateOffered: Boolean get() = davHttpClient.certificateOffered
 
     /**
@@ -74,6 +53,20 @@ internal class DavHttpSession(
         client.close()
     }
 }
+
+/**
+ * Which of an operation's two recorded exchanges describes its failure.
+ *
+ * A redirect to the proxy's login endpoint wins over the hop that followed it. dav4jvm follows a 3xx
+ * by issuing another request, so the decisive `3xx` + `Location` is overwritten by whatever the login
+ * page answered — and §5 rule 2, the class that names the proxy's sign-in page, could never match.
+ * Any other redirect loses to the latest exchange, because the hop after it is the one that failed.
+ *
+ * One [ResponseEvidence] carries one status, so only one of them can be handed over. What that
+ * status means stays the classifier's decision.
+ */
+internal fun reportable(redirect: ResponseEvidence?, last: ResponseEvidence?): ResponseEvidence? =
+    if (redirect != null && isProxyLoginRedirect(redirect)) redirect else last
 
 internal fun openDavHttpSession(davHttpClient: DavHttpClient): DavHttpSession {
     val recorder = ResponseEvidenceRecorder(davHttpClient)

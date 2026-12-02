@@ -1,9 +1,13 @@
 package app.davkeep.sync
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import app.davkeep.core.CollectionType
+import app.davkeep.core.DavCollection
 import app.davkeep.core.ErrorClass
+import app.davkeep.core.HeldReason
 import app.davkeep.core.SyncError
 
 /**
@@ -22,6 +26,10 @@ class CollectionOutcomeTest {
         pending: Int = 0,
         conflicts: List<String> = emptyList(),
         errorClass: ErrorClass? = null,
+        held: Map<HeldReason, Int> = emptyMap(),
+        undone: Int = 0,
+        heldBack: Int = 0,
+        unreadable: Int = 0,
     ) = CollectionOutcome(
         collectionId = "books",
         error = errorClass?.let {
@@ -38,6 +46,10 @@ class CollectionOutcomeTest {
         conflicts = conflicts,
         missing = missing,
         truncated = truncated,
+        held = held,
+        undone = undone,
+        heldBack = heldBack,
+        unreadable = unreadable,
     )
 
     @Test
@@ -65,5 +77,43 @@ class CollectionOutcomeTest {
     fun `a listing that left something unfetched still fails the Collection`() {
         assertTrue(outcome(missing = 1).failed)
         assertTrue(outcome(truncated = true).failed)
+    }
+
+    @Test
+    fun `a held change fails the Collection through pending, whatever its reason`() {
+        // The reasons say why; pending is still what counts every edit that did not leave.
+        assertTrue(outcome(pending = 1, held = mapOf(HeldReason.OVERSIZE to 1)).failed)
+    }
+
+    @Test
+    fun `an undone change does not fail the Collection`() {
+        // A meeting edit undone has the server's version back on the phone: nothing is left to send.
+        assertFalse(outcome(undone = 2).failed)
+    }
+
+    @Test
+    fun `the new counts default to nothing and survive the internal constructor`() {
+        val collection = DavCollection(
+            id = "books",
+            url = "https://dav.invalid/books/",
+            type = CollectionType.ADDRESS_BOOK,
+            displayName = "Contacts",
+            color = null,
+        )
+
+        val built = CollectionOutcome(
+            collection,
+            held = mapOf(HeldReason.NO_STORED_COPY to 1),
+            undone = 1,
+            heldBack = 2,
+            unreadable = 3,
+        )
+
+        assertEquals("Contacts", built.displayName)
+        assertEquals(mapOf(HeldReason.NO_STORED_COPY to 1), built.held)
+        assertEquals(1, built.undone)
+        assertEquals(2, built.heldBack)
+        assertEquals(3, built.unreadable)
+        assertEquals(emptyMap<HeldReason, Int>(), CollectionOutcome(collectionId = "x").held)
     }
 }

@@ -39,7 +39,7 @@ class SyncErrorClassifierImplTest {
 
         assertEquals(ErrorClass.ORIGIN_REFUSED_INFO, error.errorClass)
         assertEquals("supported-report", error.davCondition)
-        assertEquals("This collection doesn't support fast sync — using a slower method", error.summary)
+        assertEquals("The server does not offer quick sync for this Collection, so DAVKeep compares the full list instead.", error.summary)
         assertEquals(403, error.httpStatus)
         assertEquals("<?xml version=\"1.0\" encoding=\"utf-8\"?>", error.firstBodyLine)
         assertTrue(error.certificateOffered)
@@ -91,7 +91,8 @@ class SyncErrorClassifierImplTest {
         )
 
         assertEquals(ErrorClass.PROXY_REJECTED_CREDENTIALS, error.errorClass)
-        assertEquals("Access denied by the proxy — the token is wrong or expired", error.summary)
+        assertEquals("The proxy sent the request to its sign-in page instead of passing it on to the server. " +
+                "With Edit account, add or check the Headers and the client certificate the proxy expects.", error.summary)
         assertEquals(302, error.httpStatus)
         assertTrue(error.certificateOffered)
     }
@@ -122,7 +123,7 @@ class SyncErrorClassifierImplTest {
         )
 
         assertEquals(ErrorClass.ORIGIN_WANTS_CREDENTIALS, error.errorClass)
-        assertEquals("The server needs a username and password", error.summary)
+        assertEquals("The server asked for a username and password. Check them with Edit account.", error.summary)
     }
 
     @Test
@@ -132,7 +133,8 @@ class SyncErrorClassifierImplTest {
         val error = classifier.classify(evidence(body = body, httpStatus = 403, requestMethod = "PROPFIND"))
 
         assertEquals(ErrorClass.PROXY_INTERFERENCE, error.errorClass)
-        assertEquals("The proxy refused this request before it reached the server", error.summary)
+        assertEquals("The server refused the request with a web page instead of a calendar or contacts reply. " +
+                "Check the access rules for this hostname.", error.summary)
         assertEquals(body, error.firstBodyLine)
         assertNull(error.davCondition)
     }
@@ -156,7 +158,8 @@ class SyncErrorClassifierImplTest {
 
         assertEquals(ErrorClass.PROXY_INTERFERENCE, error.errorClass)
         assertEquals(
-            "The proxy refused this request — a certificate was sent but not accepted",
+            "DAVKeep sent the client certificate, and the server still refused the request with a web page " +
+                "instead of a calendar or contacts reply. Check that the proxy accepts this certificate.",
             error.summary,
         )
     }
@@ -171,8 +174,108 @@ class SyncErrorClassifierImplTest {
             )
         )
 
-        assertEquals(ErrorClass.PROXY_INTERFERENCE, error.errorClass)
+        // Not rule 1, and not HTML either: the server refusing the request in its own words.
+        assertEquals(ErrorClass.METHOD_REFUSED, error.errorClass)
         assertNull(error.davCondition)
+    }
+
+    /**
+     * The phone's log: a REPORT that ended on a proxy's sign-in page answered 404 with a challenge
+     * attached, and was reported as "the server needs a username and password". A challenge belongs
+     * to a 401, and an HTML page in answer to a DAV request is rule 4's.
+     */
+    @Test
+    fun `a challenge on a 404 HTML page is not the server asking for a password`() {
+        val error = classifier.classify(
+            evidence(
+                body = "<html><head><title>Sign in</title></head></html>",
+                httpStatus = 404,
+                wwwAuthenticate = "Basic realm=\"proxy\"",
+                contentType = "text/html",
+                requestMethod = "REPORT",
+            ),
+        )
+
+        assertTrue(error.errorClass != ErrorClass.ORIGIN_WANTS_CREDENTIALS)
+        assertEquals(ErrorClass.PROXY_INTERFERENCE, error.errorClass)
+    }
+
+    @Test
+    fun `a plain-text 403 on a read is the server refusing it, and not terminal`() {
+        val error = classifier.classify(
+            evidence(body = "Forbidden", httpStatus = 403, contentType = "text/plain", requestMethod = "PROPFIND"),
+        )
+
+        assertEquals(ErrorClass.METHOD_REFUSED, error.errorClass)
+        assertFalse(error.errorClass.terminal)
+    }
+
+    @Test
+    fun `a 400 on a REPORT is a refused request`() {
+        assertEquals(
+            ErrorClass.METHOD_REFUSED,
+            classifier.classify(evidence(httpStatus = 400, requestMethod = "REPORT")).errorClass,
+        )
+    }
+
+    /** The Access login is served on the team's own domain, so only its path can name it. */
+    @Test
+    fun `a redirect to the login page on another host is a credential rejection`() {
+        val error = classifier.classify(
+            evidence(
+                httpStatus = 302,
+                locationHeader = "https://team.cloudflareaccess.com/cdn-cgi/access/login/dav.invalid?kid=x&meta=y",
+                body = "<html><body>Found</body></html>",
+                contentType = "text/html",
+                requestMethod = "REPORT",
+            ),
+        )
+
+        assertEquals(ErrorClass.PROXY_REJECTED_CREDENTIALS, error.errorClass)
+        assertEquals(302, error.httpStatus)
+    }
+
+    @Test
+    fun `the login path in a query parameter is not a login redirect`() {
+        assertFalse(isProxyLoginLocation("https://dav.invalid/dav/?next=/cdn-cgi/access/login"))
+        assertTrue(isProxyLoginLocation("/cdn-cgi/access/login?redirect_url=%2Fdav%2F"))
+        assertFalse(isProxyLoginLocation(null))
+    }
+
+    @Test
+    fun `a redirect nobody followed is its own line, not a rewritten response`() {
+        val error = classifier.classify(
+            evidence(
+                httpStatus = 301,
+                locationHeader = "https://elsewhere.invalid/dav/",
+                body = "<html><body>Moved</body></html>",
+                contentType = "text/html",
+                requestMethod = "PROPFIND",
+            ),
+        )
+
+        assertEquals(ErrorClass.PROXY_INTERFERENCE, error.errorClass)
+        assertEquals(ErrorSummary.REDIRECT_NOT_FOLLOWED, error.summary)
+    }
+
+    @Test
+    fun `a 429 is the retryable server class with its own line`() {
+        val error = classifier.classify(evidence(httpStatus = 429, requestMethod = "REPORT"))
+
+        assertEquals(ErrorClass.SERVER_ERROR, error.errorClass)
+        assertTrue(error.errorClass.retryable)
+        assertEquals(ErrorSummary.SERVER_BUSY, error.summary)
+    }
+
+    @Test
+    fun `only a 403 on a write points at the read-only setting`() {
+        val forbidden = classifier.classify(evidence(httpStatus = 403, requestMethod = "PUT"))
+        val tooLarge = classifier.classify(evidence(httpStatus = 413, requestMethod = "PUT"))
+
+        assertEquals(ErrorClass.METHOD_REFUSED, forbidden.errorClass)
+        assertEquals(ErrorClass.METHOD_REFUSED, tooLarge.errorClass)
+        assertEquals(ErrorSummary.METHOD_REFUSED_WRITE_OTHER, tooLarge.summary)
+        assertTrue(forbidden.summary != tooLarge.summary)
     }
 
     @Test
@@ -189,7 +292,7 @@ class SyncErrorClassifierImplTest {
         val error = classifier.classify(evidence(httpStatus = 400, requestMethod = "OPTIONS"))
 
         assertEquals(ErrorClass.METHOD_REFUSED, error.errorClass)
-        assertEquals("The server rejected this request type", error.summary)
+        assertEquals("The server does not support this kind of request.", error.summary)
         assertEquals("OPTIONS", error.requestMethod)
     }
 
@@ -213,7 +316,7 @@ class SyncErrorClassifierImplTest {
         )
 
         assertEquals(ErrorClass.TRANSPORT_FAILURE, error.errorClass)
-        assertEquals("Couldn't reach the server", error.summary)
+        assertEquals("DAVKeep could not reach the server. The next sync will try again.", error.summary)
         assertNull(error.httpStatus)
         assertTrue(error.certificateOffered)
     }
@@ -231,7 +334,7 @@ class SyncErrorClassifierImplTest {
         )
 
         assertEquals(ErrorClass.MALFORMED_RESPONSE, error.errorClass)
-        assertEquals("The server's response couldn't be understood", error.summary)
+        assertEquals("DAVKeep could not read the server's response.", error.summary)
         assertEquals(207, error.httpStatus)
     }
 
@@ -256,7 +359,8 @@ class SyncErrorClassifierImplTest {
         )
 
         assertEquals(ErrorClass.NO_CERTIFICATE_SENT, error.errorClass)
-        assertEquals("No certificate was sent", error.summary)
+        assertEquals("DAVKeep sent no client certificate, and the secure connection failed. " +
+                "Check the certificate chosen for this Account.", error.summary)
         assertEquals(403, error.httpStatus)
         assertEquals("Forbidden", error.firstBodyLine)
         assertEquals("PROPFIND", error.requestMethod)
@@ -273,18 +377,20 @@ class SyncErrorClassifierImplTest {
     @Test
     fun `classes raised without a response carry their own class and wording`() {
         assertEquals(ErrorClass.CERTIFICATE_UNAVAILABLE, certificateUnavailable().errorClass)
-        assertEquals("The selected certificate is no longer available — reselect it", certificateUnavailable().summary)
+        assertEquals("This phone no longer has the client certificate this Account uses. " +
+                "Choose the certificate again with Edit account.", certificateUnavailable().summary)
 
         val unreadable = credentialsUnreadable(IllegalStateException("keystore"))
         assertEquals(ErrorClass.CREDENTIALS_UNREADABLE, unreadable.errorClass)
         assertEquals(
-            "Credentials can't be read — this happens after restoring a device. Re-enter them.",
+            "DAVKeep cannot read the saved Credentials. This happens after a device restore. " +
+                "Enter them again with Edit account, or import an export file.",
             unreadable.summary,
         )
 
         val malformed = malformedResponse(evidence(httpStatus = 207, certificateOffered = true), IllegalArgumentException("bad xml"))
         assertEquals(ErrorClass.MALFORMED_RESPONSE, malformed.errorClass)
-        assertEquals("The server's response couldn't be understood", malformed.summary)
+        assertEquals("DAVKeep could not read the server's response.", malformed.summary)
         assertEquals(207, malformed.httpStatus)
     }
 
@@ -307,4 +413,109 @@ class SyncErrorClassifierImplTest {
         certificateOffered = certificateOffered,
         transportFailure = transportFailure,
     )
+
+    @Test
+    fun `a plain 4xx on a read says the server refused it, not that it lacks the method`() {
+        val error = classifier.classify(evidence(httpStatus = 403, requestMethod = "PROPFIND", body = "Forbidden"))
+
+        assertEquals(ErrorClass.METHOD_REFUSED, error.errorClass)
+        assertEquals("The server refused this request. The details show the HTTP status it gave.", error.summary)
+    }
+
+    @Test
+    fun `a redirect's body line and target carry no query`() {
+        val error = classifier.classify(
+            evidence(
+                httpStatus = 302,
+                locationHeader = "https://x.cloudflareaccess.com/cdn-cgi/access/login/h?kid=1&meta=eyJabc",
+                body = "<a href=\"https://x.cloudflareaccess.com/cdn-cgi/access/login/h?meta=eyJabc\">Found</a>.",
+                requestMethod = "PROPFIND",
+            ),
+        )
+
+        assertEquals(ErrorClass.PROXY_REJECTED_CREDENTIALS, error.errorClass)
+        assertFalse(error.firstBodyLine!!, error.firstBodyLine!!.contains("meta="))
+        assertEquals("https://x.cloudflareaccess.com/cdn-cgi/access/login/h", error.location)
+    }
+
+    @Test
+    fun `a Header value HTTP cannot carry is named, terminal and never a transport failure`() {
+        val error = classifier.classify(
+            evidence(
+                httpStatus = null,
+                requestMethod = "PROPFIND",
+                transportFailure = app.davkeep.net.IllegalHeaderValueException("X-Token", 4),
+            ),
+        )
+
+        assertEquals(ErrorClass.CREDENTIALS_UNREADABLE, error.errorClass)
+        assertTrue(error.errorClass.terminal)
+        assertTrue(error.summary, error.summary.contains("\"X-Token\""))
+        assertTrue(error.summary, error.summary.contains("position 4"))
+    }
+
+    @Test
+    fun `a Header name HTTP cannot carry is the same terminal class, named by the part before the character`() {
+        val error = classifier.classify(
+            evidence(
+                httpStatus = null,
+                requestMethod = "PROPFIND",
+                // As an HTTP engine hands it on: wrapped, with the interceptor's exception as the cause.
+                transportFailure = IOException("call failed", app.davkeep.net.IllegalHeaderNameException("CF-Access-Client", 17)),
+            ),
+        )
+
+        assertEquals(ErrorClass.CREDENTIALS_UNREADABLE, error.errorClass)
+        assertTrue(error.errorClass.terminal)
+        assertFalse(error.errorClass.retryable)
+        assertEquals(
+            "The Header name that starts with \"CF-Access-Client\" has a character that HTTP headers cannot carry, " +
+                "at position 17. Type the name again with Edit account.",
+            error.summary,
+        )
+    }
+
+    /**
+     * A pasted Collection URL or an `href` on another host: the origin guard refused the first request,
+     * so nothing was recorded and there is no status. The request never left the phone and the next
+     * sync asks for the same URL, so it is neither "could not reach the server" nor retried.
+     */
+    @Test
+    fun `a refused first request to another server is not a transport failure`() {
+        val refused = app.davkeep.net.CrossOriginRequestRefused(
+            okhttp3.HttpUrl.Builder().scheme("https").host("contacts.example.invalid").encodedPath("/home/").build(),
+        )
+
+        val error = classifier.classify(
+            evidence(httpStatus = null, requestMethod = "PROPFIND", transportFailure = IOException("wrapped", refused)),
+        )
+
+        assertEquals(ErrorClass.PROXY_INTERFERENCE, error.errorClass)
+        assertFalse(error.errorClass.retryable)
+        assertEquals(
+            "DAVKeep did not send this request to contacts.example.invalid, because it is not this Account's server address.",
+            error.summary,
+        )
+        assertNull(error.httpStatus)
+    }
+
+    /** After a login redirect the refused hop is not what happened: the redirect is, and rule 2 reads it. */
+    @Test
+    fun `a refused hop after a login redirect is still the proxy rejecting the Credentials`() {
+        val refused = app.davkeep.net.CrossOriginRequestRefused(
+            okhttp3.HttpUrl.Builder().scheme("https").host("team.cloudflareaccess.com")
+                .encodedPath("/cdn-cgi/access/login/dav.invalid").build(),
+        )
+
+        val error = classifier.classify(
+            evidence(
+                httpStatus = 302,
+                locationHeader = "https://team.cloudflareaccess.com/cdn-cgi/access/login/dav.invalid?kid=x",
+                requestMethod = "REPORT",
+                transportFailure = refused,
+            ),
+        )
+
+        assertEquals(ErrorClass.PROXY_REJECTED_CREDENTIALS, error.errorClass)
+    }
 }

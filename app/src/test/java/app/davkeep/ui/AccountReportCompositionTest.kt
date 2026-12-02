@@ -3,6 +3,9 @@ package app.davkeep.ui
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import app.davkeep.sync.RunEnd
+import app.davkeep.sync.RunKind
+import app.davkeep.sync.StopCause
 
 /**
  * Contacts and calendars run separately, and each writes only its own verdict. These pin the rule
@@ -118,5 +121,107 @@ class AccountReportCompositionTest {
         )
 
         assertNull(composed.composedSummary)
+    }
+
+    // ------------------------------------------------------------ last synced (screens-4)
+
+    @Test
+    fun `last synced is the oldest success of the authorities asked about`() {
+        val composed = report(
+            status = AccountStatus.OK,
+            CONTACTS to AuthorityReport(AccountStatus.OK, lastSuccessAt = 3_000L),
+            CALENDAR to AuthorityReport(AccountStatus.OK, lastSuccessAt = 1_000L),
+        )
+
+        assertEquals(1_000L, composed.lastSuccessAt(setOf(CONTACTS, CALENDAR)))
+        assertEquals(3_000L, composed.lastSuccessAt(setOf(CONTACTS)))
+    }
+
+    /** A calendar's success must not stand in for contacts that have never synced. */
+    @Test
+    fun `an authority that ran and never succeeded leaves nothing to show`() {
+        val composed = report(
+            status = AccountStatus.FAILED,
+            CONTACTS to AuthorityReport(AccountStatus.FAILED, lastSuccessAt = null),
+            CALENDAR to AuthorityReport(AccountStatus.OK, lastSuccessAt = 1_000L),
+        )
+
+        assertNull(composed.lastSuccessAt(setOf(CONTACTS, CALENDAR)))
+    }
+
+    @Test
+    fun `an authority that has not run yet says nothing either way`() {
+        val composed = report(
+            status = AccountStatus.OK,
+            CALENDAR to AuthorityReport(AccountStatus.OK, lastSuccessAt = 1_000L),
+        )
+
+        assertEquals(1_000L, composed.lastSuccessAt(setOf(CONTACTS, CALENDAR)))
+        assertNull(composed.lastSuccessAt(setOf(CONTACTS)))
+        assertNull(composed.lastSuccessAt(emptySet()))
+    }
+
+    @Test
+    fun `a failed run keeps the last success and moves the last try`() {
+        val succeeded = mergeRun(
+            previous = null,
+            authority = CONTACTS,
+            atMillis = 1_000L,
+            status = AccountStatus.OK,
+            summary = null,
+            collections = listOf(CollectionReport("dav-1", CollectionOutcome.OK)),
+            kind = RunKind.SCHEDULED,
+            intervalSeconds = 900L,
+        )
+        val failed = mergeRun(
+            previous = succeeded,
+            authority = CONTACTS,
+            atMillis = 2_000L,
+            status = AccountStatus.FAILED,
+            summary = "The server asked for a username and password.",
+            collections = listOf(CollectionReport("dav-1", CollectionOutcome.FAILED)),
+            kind = RunKind.SCHEDULED,
+            end = RunEnd.StoppedEarly(StopCause.CREDENTIALS, skipped = 0),
+            intervalSeconds = 900L,
+        )!!
+
+        assertEquals(2_000L, failed.lastSyncAt)
+        assertEquals(1_000L, failed.lastSuccessAt(setOf(CONTACTS)))
+    }
+
+    @Test
+    fun `a run that synced no Collection is not a success`() {
+        val nothing = mergeRun(
+            previous = null,
+            authority = CALENDAR,
+            atMillis = 1_000L,
+            status = AccountStatus.OK,
+            summary = null,
+            collections = emptyList(),
+            kind = RunKind.MANUAL,
+            end = RunEnd.NothingSelected,
+            intervalSeconds = 900L,
+        )!!
+
+        assertNull(nothing.lastSuccessAt(setOf(CALENDAR)))
+    }
+
+    @Test
+    fun `the record can be narrowed to the Collections still selected`() {
+        val composed = AccountReport(
+            status = AccountStatus.PARTIAL,
+            lastSyncAt = 0L,
+            collections = listOf(
+                CollectionReport("dav-kept", CollectionOutcome.OK),
+                CollectionReport("dav-deselected", CollectionOutcome.FAILED),
+            ),
+        )
+
+        assertEquals(listOf("dav-kept"), composed.withCollections(setOf("dav-kept", "dav-new")).collections.map { it.collectionId })
+    }
+
+    private companion object {
+        const val CONTACTS = "com.android.contacts"
+        const val CALENDAR = "com.android.calendar"
     }
 }

@@ -47,9 +47,9 @@ class DavHttpClientFactoryImpl(
         // Added after it, so a Header configured under a name Basic also uses is the one that is sent.
         builder.addInterceptor(DavHeaderInterceptor(davAccount.headers))
         // Added last, so it sees what the two above attached. dav4jvm follows redirects itself, and
-        // its loop has no same-origin rule — this is what keeps a `Location` pointing elsewhere from
-        // being handed the Account.
-        builder.addInterceptor(OriginGuardInterceptor(davAccount.origin, davAccount.headers.map { it.name }))
+        // its loop has no same-origin rule — this is what refuses a request a `Location` pointed
+        // elsewhere, before it carries anything of the Account.
+        builder.addInterceptor(OriginGuardInterceptor(davAccount.origin))
 
         val keyManager = keyManagerFor(davAccount)
         if (keyManager != null) {
@@ -87,7 +87,7 @@ internal class DavHttpClientImpl(
 
     /**
      * Sticky for the lifetime of this client: a client belongs to one sync run, so this answers
-     * "did that run ever reach a handshake that asked for a certificate".
+     * "did that run ever present the Account's certificate in a handshake". Read live, never copied.
      */
     override val certificateOffered: Boolean get() = keyManager?.certificateOffered == true
 }

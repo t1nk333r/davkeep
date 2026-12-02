@@ -6,7 +6,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import app.davkeep.core.ChangeKind
+import app.davkeep.core.HeldReason
 import app.davkeep.core.LocalChange
+import app.davkeep.core.RefusedReason
+import app.davkeep.core.UploadBody
+import app.davkeep.core.UploadResult
 
 /**
  * What step U decides before it sends anything.
@@ -150,5 +154,31 @@ class UploadStepTest {
         assertEquals("abc", storedEtag("  \"abc\"  "))
         assertNull(storedEtag(null))
         assertNull(storedEtag("\"\""))
+    }
+
+    @Test
+    fun `bytes are sent, and a held change stays on the phone`() {
+        val update = change(ChangeKind.UPDATE, rowId = 1, key = "/cal/main/one.ics")
+
+        assertEquals(UploadStep.SEND, uploadStepFor(UploadResult.Send(UploadBody("BEGIN:VCALENDAR", "uid")), update))
+        assertEquals(UploadStep.HOLD, uploadStepFor(UploadResult.Held(HeldReason.OVERSIZE), update))
+    }
+
+    @Test
+    fun `a refused change to an existing resource is undone`() {
+        // An edit to a meeting someone else organises: given up, so the run's restore puts the
+        // server's version back. Neither a conflict nor a read-only refusal.
+        val update = change(ChangeKind.UPDATE, rowId = 1, key = "/cal/main/meeting.ics")
+
+        assertEquals(UploadStep.UNDO, uploadStepFor(UploadResult.Refused(RefusedReason.MEETING), update))
+    }
+
+    @Test
+    fun `a refused create is held, because there is nothing to undo it to`() {
+        // The rows are the only copy of a new item. Undoing it would strand it, as it would on a
+        // read-only Collection.
+        val create = change(ChangeKind.CREATE, rowId = 2)
+
+        assertEquals(UploadStep.HOLD, uploadStepFor(UploadResult.Refused(RefusedReason.MEETING), create))
     }
 }

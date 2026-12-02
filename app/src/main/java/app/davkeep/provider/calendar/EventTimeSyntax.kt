@@ -107,8 +107,15 @@ internal fun eventTimes(
         EventShape.RECURRING_MASTER -> EventTimes(
             dtStart = dtStart,
             dtEnd = null,
-            duration = explicitDuration?.takeIf { it.isNotBlank() }
-                ?: durationStorageValue((endInstant - dtStart) / 1000L, allDay),
+            // An all-day master always stores the days form, whatever the source spelled: `P1W` and
+            // `PT24H` are legal RFC 5545 durations that `fixAllDayTime` cannot parse, and the provider
+            // then rejects the row or rewrites its length. A timed master keeps the source's text.
+            duration = if (allDay) {
+                durationStorageValue((endInstant - dtStart) / 1000L, true)
+            } else {
+                explicitDuration?.takeIf { it.isNotBlank() }
+                    ?: durationStorageValue((endInstant - dtStart) / 1000L, false)
+            },
             allDay = allDay,
             eventTimeZone = eventTimeZoneId(dayZone),
             eventEndTimeZone = endTimeZone,

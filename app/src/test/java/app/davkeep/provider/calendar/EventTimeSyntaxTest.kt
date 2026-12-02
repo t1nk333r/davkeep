@@ -122,6 +122,28 @@ class EventTimeSyntaxTest {
         assertEquals(Instant.parse("2026-04-05T00:00:00Z").toEpochMilli(), override.originalInstanceTime)
     }
 
+    /**
+     * `fixAllDayTime` parses the digits of an all-day row's DURATION itself, so a week or an hour
+     * count the server was free to send has to arrive in the column as whole days.
+     */
+    @Test
+    fun `an all-day master stores its length in days whatever the source spelled`() {
+        fun allDayWith(duration: String) = eventTimes(
+            shape = EventShape.RECURRING_MASTER,
+            start = IcalDate("20260401", null),
+            end = null,
+            recurrenceId = null,
+            explicitDuration = duration,
+            startZone = berlin,
+            endZone = null,
+            recurrenceIdZone = null,
+        )
+
+        assertEquals("P7D", allDayWith("P1W")!!.duration)
+        assertEquals("P1D", allDayWith("PT24H")!!.duration)
+        assertNull(allDayWith("P1W")!!.dtEnd)
+    }
+
     @Test
     fun `date lists use the provider syntax, not iCalendar property text`() {
         val timed = listOf(IcalDate("20260412T090000", "Europe/Berlin"), IcalDate("20260413T090000", "Europe/Berlin"))

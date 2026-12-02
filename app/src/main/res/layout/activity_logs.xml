@@ -1,18 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The log as a terminal: a titled panel, and the entries as its output.
+  The log: a toolbar with Search and Share, a row of filter chips, and the runs.
 
-  The theme has no window action bar, so the toolbar is this screen's own. The four questions a
-  reader asks of a ring buffer — what does it say, which Account, which level, which of the two
-  kinds — are controls that stay visible rather than menu items that have to be found, because what
-  the reader filtered to is the question they are about to read.
-
-  The chrome around the window is the app's own: the toolbar, the field, the selectors and the button
-  are the same themed components the other screens show, so this reads as a screen of this app rather
-  than a window borrowed from another program. What stays terminal is the output — monospace in
-  aligned columns, the level designators' own colours — and it is printed on
-  one of the app's cards rather than on a surface of its own, so the reader's eye lands on the lines
-  instead of on the frame around them.
+  The chips are the questions a reader asks of the log (only the problems, only syncs or only
+  discovery, only one Account), and they scroll sideways rather than wrap, so the list keeps the
+  height. Everything is the app's own theme; the only colours of the log's own are the three that go
+  with the outcome words.
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -29,225 +22,89 @@
         <com.google.android.material.appbar.MaterialToolbar
             android:id="@+id/log_toolbar"
             android:layout_width="match_parent"
-            android:layout_height="?attr/actionBarSize" />
+            android:layout_height="?attr/actionBarSize"
+            app:title="@string/log_screen_title" />
 
     </com.google.android.material.appbar.AppBarLayout>
 
-    <LinearLayout
+    <HorizontalScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:paddingStart="12dp"
-        android:paddingTop="8dp"
-        android:paddingEnd="12dp"
-        android:paddingBottom="4dp">
+        android:clipToPadding="false"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:scrollbars="none">
 
-        <!-- Each row now holds at most two controls: a spinner's selected value has to stay legible
-             on a narrow screen, and three of them on one line are three ellipses that say nothing
-             about which one filters what. -->
-        <EditText
-            android:id="@+id/log_search"
-            android:layout_width="match_parent"
+        <com.google.android.material.chip.ChipGroup
+            android:id="@+id/log_chips"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:hint="@string/log_search_hint"
-            android:imeOptions="actionSearch"
-            android:importantForAutofill="no"
-            android:inputType="text"
-            android:maxLines="1" />
+            app:singleLine="true" />
 
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:orientation="horizontal">
+    </HorizontalScrollView>
 
-            <!-- The open list is drawn on the theme's own menu surface: the spinner's default popup
-                 background is a translucent grey that belongs to no palette this app uses. -->
-            <androidx.appcompat.widget.AppCompatSpinner
-                android:id="@+id/log_level_filter"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:popupBackground="?attr/popupMenuBackground" />
-
-            <androidx.appcompat.widget.AppCompatSpinner
-                android:id="@+id/log_kind_filter"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
-                android:popupBackground="?attr/popupMenuBackground" />
-
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal">
-
-            <androidx.appcompat.widget.AppCompatSpinner
-                android:id="@+id/log_account_filter"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:popupBackground="?attr/popupMenuBackground" />
-
-            <!-- Labelled with the order it is currently in, so the direction is readable without
-                 opening anything. -->
-            <Button
-                android:id="@+id/log_sort"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:text="@string/log_sort_newest" />
-
-        </LinearLayout>
-
-        <TextView
-            android:id="@+id/log_showing"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:textAppearance="?attr/textAppearanceBodySmall" />
-
-    </LinearLayout>
-
-    <!-- The window: its bar, the hairline under it, and the body the entries are printed on. Its fill
-         and its outline are the theme's, the same ones any other card in this app is drawn with. -->
-    <com.google.android.material.card.MaterialCardView
-        style="?attr/materialCardViewOutlinedStyle"
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginStart="12dp"
-        android:layout_marginEnd="12dp"
         android:layout_weight="1">
 
-        <LinearLayout
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/log_list"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:orientation="vertical">
+            android:clipToPadding="false"
+            android:paddingBottom="16dp"
+            android:scrollbars="vertical" />
 
-            <LinearLayout
-                android:layout_width="match_parent"
+        <LinearLayout
+            android:id="@+id/log_loading"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <com.google.android.material.progressindicator.CircularProgressIndicator
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:background="?attr/colorSurfaceVariant"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="12dp"
-                android:paddingTop="8dp"
-                android:paddingEnd="12dp"
-                android:paddingBottom="8dp">
+                android:indeterminate="true" />
 
-                <!-- What is on screen, named: the file this terminal is showing. -->
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:ellipsize="end"
-                    android:fontFamily="monospace"
-                    android:maxLines="1"
-                    android:text="@string/log_file_name"
-                    android:textColor="?attr/colorOnSurfaceVariant"
-                    android:textSize="12sp" />
-
-            </LinearLayout>
-
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:background="?attr/colorOutline" />
-
-            <FrameLayout
-                android:layout_width="match_parent"
-                android:layout_height="0dp"
-                android:layout_weight="1">
-
-                <androidx.recyclerview.widget.RecyclerView
-                    android:id="@+id/log_list"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:clipToPadding="false"
-                    android:paddingTop="6dp"
-                    android:paddingBottom="10dp"
-                    android:scrollbars="vertical" />
-
-                <LinearLayout
-                    android:id="@+id/log_loading"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
-                    android:gravity="center"
-                    android:orientation="vertical"
-                    android:visibility="gone">
-
-                    <ProgressBar
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:indeterminate="true"
-                        android:indeterminateTint="?attr/colorPrimary" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:fontFamily="monospace"
-                        android:text="@string/log_loading"
-                        android:textColor="?attr/colorOnSurfaceVariant"
-                        android:textSize="12sp" />
-
-                </LinearLayout>
-
-                <!-- Read-but-nothing, and read-but-nothing-matches: one view, because both are the absence of
-                     entries and the words are what tell them apart. -->
-                <TextView
-                    android:id="@+id/log_message"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
-                    android:fontFamily="monospace"
-                    android:gravity="center"
-                    android:padding="24dp"
-                    android:textColor="?attr/colorOnSurfaceVariant"
-                    android:textSize="12sp"
-                    android:visibility="gone" />
-
-                <!-- An unreadable log is information, so it has its own state and says what failed. -->
-                <TextView
-                    android:id="@+id/log_error"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
-                    android:fontFamily="monospace"
-                    android:gravity="center"
-                    android:padding="24dp"
-                    android:textColor="?attr/colorError"
-                    android:textIsSelectable="true"
-                    android:textSize="12sp"
-                    android:visibility="gone" />
-
-            </FrameLayout>
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="@string/log_loading"
+                android:textAppearance="?attr/textAppearanceBodyMedium"
+                android:textColor="?attr/colorOnSurfaceVariant" />
 
         </LinearLayout>
 
-    </com.google.android.material.card.MaterialCardView>
+        <!-- Read-but-empty and read-but-nothing-matches: one view, and the words tell them apart. -->
+        <TextView
+            android:id="@+id/log_message"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:padding="24dp"
+            android:textAppearance="?attr/textAppearanceBodyMedium"
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:visibility="gone" />
 
-    <!-- The dialog put this above the entries; here it is a caption that opens on a tap, because on
-         a small screen a paragraph that is always fully open costs the list more than it is worth.
-         Its first two lines still say the load-bearing part: what never enters the log. -->
-    <TextView
-        android:id="@+id/log_note"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:ellipsize="end"
-        android:fontFamily="monospace"
-        android:maxLines="2"
-        android:paddingStart="12dp"
-        android:paddingTop="8dp"
-        android:paddingEnd="12dp"
-        android:paddingBottom="12dp"
-        android:text="@string/log_note"
-        android:textColor="?attr/colorOnSurfaceVariant"
-        android:textSize="12sp" />
+        <!-- An unreadable log is information, so it has its own state and says what failed. -->
+        <TextView
+            android:id="@+id/log_error"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:padding="24dp"
+            android:textAppearance="?attr/textAppearanceBodyMedium"
+            android:textColor="?attr/colorError"
+            android:textIsSelectable="true"
+            android:visibility="gone" />
+
+    </FrameLayout>
 
 </LinearLayout>

@@ -6,6 +6,10 @@
   needed a full sentence to be honest about what it does and turned every row into a paragraph. A
   row is a summary; this is where the summary is changed, and where there is room to say what each
   answer means without crowding the list.
+
+  The toolbar names the Collection and its type. The last outcome sits in a tonal card under it,
+  then the two switches with their notes, then the address, which is the longest thing about a
+  Collection and is here to be read and copied rather than scanned.
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -39,30 +43,29 @@
             android:paddingEnd="16dp"
             android:paddingBottom="32dp">
 
-            <TextView
-                android:id="@+id/collection_meta"
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.Material3.CardView.Filled"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:textAppearance="?attr/textAppearanceBodyMedium" />
+                app:cardBackgroundColor="?attr/colorSecondaryContainer">
 
-            <TextView
-                android:id="@+id/collection_state"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:textAppearance="?attr/textAppearanceBodySmall" />
+                <TextView
+                    android:id="@+id/collection_state"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:padding="16dp"
+                    android:textAppearance="?attr/textAppearanceBodyMedium"
+                    android:textColor="?attr/colorOnSecondaryContainer" />
 
-            <com.google.android.material.divider.MaterialDivider
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="20dp" />
+            </com.google.android.material.card.MaterialCardView>
 
             <com.google.android.material.materialswitch.MaterialSwitch
                 android:id="@+id/collection_selected"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
-                android:text="@string/collection_selected_switch"
+                android:layout_marginTop="20dp"
+                android:minHeight="48dp"
+                android:text="@string/collection_select"
                 android:textAppearance="?attr/textAppearanceBodyLarge" />
 
             <TextView
@@ -71,7 +74,8 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:text="@string/collection_selected_note"
-                android:textAppearance="?attr/textAppearanceBodySmall" />
+                android:textAppearance="?attr/textAppearanceBodySmall"
+                android:textColor="?attr/colorOnSurfaceVariant" />
 
             <com.google.android.material.divider.MaterialDivider
                 android:layout_width="match_parent"
@@ -83,6 +87,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
+                android:minHeight="48dp"
                 android:text="@string/collection_writable"
                 android:textAppearance="?attr/textAppearanceBodyLarge" />
 
@@ -92,7 +97,45 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:text="@string/collection_writable_note"
-                android:textAppearance="?attr/textAppearanceBodySmall" />
+                android:textAppearance="?attr/textAppearanceBodySmall"
+                android:textColor="?attr/colorOnSurfaceVariant" />
+
+            <com.google.android.material.divider.MaterialDivider
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="20dp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:text="@string/collection_address"
+                android:textAppearance="?attr/textAppearanceTitleSmall" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/collection_url"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textAppearance="?attr/textAppearanceBodyMedium"
+                    android:textIsSelectable="true" />
+
+                <Button
+                    android:id="@+id/collection_copy"
+                    style="?attr/borderlessButtonStyle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:text="@string/copy"
+                    app:icon="@drawable/ic_copy" />
+            </LinearLayout>
 
         </LinearLayout>
     </ScrollView>

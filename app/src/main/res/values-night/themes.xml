@@ -3,9 +3,11 @@
     <!--
       Dark mode: the surface is dark, so the system bars need light icons. The values/ variant sets
       the opposite, and between them the bars are legible in both modes without any screen opting
-      out of the theme.
+      out of the theme. The primary pair resolves to the night colours in values-night/colors_brand.
     -->
     <style name="Theme.DavProvider" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/brand_primary</item>
+        <item name="colorOnPrimary">@color/brand_on_primary</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
     </style>

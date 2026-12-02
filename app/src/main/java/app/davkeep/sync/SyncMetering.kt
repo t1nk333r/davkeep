@@ -4,6 +4,7 @@ import android.accounts.Account
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import app.davkeep.core.DavCollection
 
 /**
  * Whether the network a run would go over is metered.
@@ -46,6 +47,17 @@ internal class ConnectivityManagerMetering(context: Context) : NetworkMetering {
 fun interface SyncDeferralRecorder {
     fun recordDeferred(account: Account)
 }
+
+/**
+ * Whether a recorded deferral still describes the Account, given its [collections] as they stand.
+ *
+ * Only a run clears the record, and once no authority has anything selected and available, no run
+ * comes: the schedule is gone. The record would then say "waiting for Wi-Fi" for good over an
+ * Account that waits for nothing, so it counts only while something is left to sync. Selecting a
+ * Collection again brings it back until the next run replaces it, which is the run it was about.
+ */
+internal fun deferralStands(recorded: Boolean, collections: List<DavCollection>): Boolean =
+    recorded && hasSyncableCollections(collections)
 
 /** What a run may do, decided before it has done anything. */
 internal sealed interface RunDecision {

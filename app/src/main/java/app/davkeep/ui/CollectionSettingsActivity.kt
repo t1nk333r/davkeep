@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -60,7 +61,8 @@ class CollectionSettingsActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        render()
+        // onCreate returns early for a screen with no subject; it is already finishing.
+        if (::account.isInitialized) render()
     }
 
     override fun onDestroy() {
@@ -72,7 +74,8 @@ class CollectionSettingsActivity : AppCompatActivity() {
      * Reads the record and draws it.
      *
      * Read on every resume rather than held: a sync that ran while this screen was open changes what
-     * the state line says, and the record is the only place that is true.
+     * the state line says, and the record is the only place that is true. Both reads go to
+     * AccountManager, so they run on the executor and the drawing comes back to the main thread.
      *
      * The record is read without Credentials. This screen needs none, and reading them would make it
      * unreachable exactly when the accounts screen still lists the Account: after a restore the
@@ -80,25 +83,45 @@ class CollectionSettingsActivity : AppCompatActivity() {
      * with the write switch, which lives only here, out of reach and nothing said about why.
      */
     private fun render() {
-        val stored = UiDependencies.accountStore(this).list().firstOrNull { it.label == account.name }
-        val collection = stored?.collections?.firstOrNull { it.id == collectionId }
-        if (collection == null) {
-            // The Account or the Collection was removed while this screen was open.
-            finish()
-            return
+        executor.execute {
+            val stored = try {
+                UiDependencies.accountStore(this).list().firstOrNull { it.label == account.name }
+            } catch (e: Exception) {
+                null
+            }
+            val collection = stored?.collections?.firstOrNull { it.id == collectionId }
+            // What the row had to ellipsize: the last outcome in full, and — for a Collection a walk
+            // retired — the fact that its switches still mean something for rows already on the phone.
+            val report = collection?.let {
+                SyncStatusStore(this).read(account)?.collections?.firstOrNull { it.collectionId == collection.id }
+            }
+            main.post {
+                if (!isActive()) return@post
+                if (collection == null) {
+                    // The Account or the Collection was removed while this screen was open.
+                    finish()
+                    return@post
+                }
+                draw(collection, report)
+            }
         }
+    }
 
-        findViewById<MaterialToolbar>(R.id.collection_toolbar).title = collectionTitle(collection)
-        findViewById<TextView>(R.id.collection_meta).text = getString(
-            R.string.collection_meta,
-            collectionTypeLabel(this, collection.type),
-            collection.url,
-        )
-        // What the row had to ellipsize: the last outcome in full, and — for a Collection a walk
-        // retired — the fact that its switches still mean something for rows already on the phone.
-        val report = SyncStatusStore(this).read(account)
-            ?.collections?.firstOrNull { it.collectionId == collection.id }
+    private fun draw(collection: DavCollection, report: CollectionReport?) {
+        val name = collectionTitle(collection)
+        // The Activity's own title too, which is what recents and TalkBack announce for the screen.
+        title = name
+        findViewById<MaterialToolbar>(R.id.collection_toolbar).apply {
+            title = name
+            subtitle = collectionTypeTitle(this@CollectionSettingsActivity, collection.type)
+        }
         findViewById<TextView>(R.id.collection_state).text = collectionState(this, collection, report)
+        // Without userinfo: an address an older build stored as typed can carry a password.
+        val address = displayUrl(collection.url)
+        findViewById<TextView>(R.id.collection_url).text = address
+        findViewById<Button>(R.id.collection_copy).setOnClickListener {
+            copyToClipboard(this, getString(R.string.collection_address), address)
+        }
 
         bind(R.id.collection_selected, collection.selected) { value ->
             write(reschedule = true) { it.copy(selected = value) }
@@ -128,21 +151,27 @@ class CollectionSettingsActivity : AppCompatActivity() {
      */
     private fun write(reschedule: Boolean, change: (DavCollection) -> DavCollection) {
         executor.execute {
-            val written = try {
+            val update = try {
                 UiDependencies.accountStore(this).updateCollection(account, collectionId, change)
             } catch (e: Exception) {
+                null
+            }
+            if (update == null) {
                 main.post {
-                    if (!isFinishing) {
-                        Toast.makeText(this, getString(R.string.save_failed, e.javaClass.simpleName), Toast.LENGTH_LONG).show()
+                    if (isActive()) {
+                        Toast.makeText(this, R.string.change_failed, Toast.LENGTH_LONG).show()
                         render()
                     }
                 }
                 return@execute
             }
-            if (reschedule) SyncScheduler.applySelection(this, account, written)
-            main.post { if (!isFinishing) render() }
+            if (reschedule) SyncScheduler.applySelection(this, account, update.after)
+            main.post { if (isActive()) render() }
         }
     }
+
+    /** Destroyed covers a rotation, after which the executor is shut down and takes no more work. */
+    private fun isActive(): Boolean = !isFinishing && !isDestroyed
 
     companion object {
         private const val EXTRA_ACCOUNT_NAME = "account_name"

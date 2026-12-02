@@ -132,6 +132,13 @@ data class SyncError(
     val requestMethod: String?,
     val davCondition: String? = null,
     val cause: Throwable? = null,
+    /**
+     * Where a `3xx` pointed, as scheme, host, port and path only (see `loggableUrl`). Null for any
+     * other answer. A proxy's sign-in redirect is the one piece of evidence that says the proxy, not
+     * the Origin, turned the request away, and its query carries a signed token, so it is cut here,
+     * once, before any screen or log can show it.
+     */
+    val location: String? = null,
 )
 
 /** Evidence handed to the classifier. Deliberately transport-agnostic so it is testable. */
@@ -144,6 +151,8 @@ data class ResponseEvidence(
     val requestMethod: String?,
     val certificateOffered: Boolean,
     val transportFailure: Throwable? = null,
+    /** The URL the request was sent to, which a relative [locationHeader] is resolved against. */
+    val requestUrl: String? = null,
 )
 
 interface SyncErrorClassifier {
@@ -181,17 +190,31 @@ data class ClientIdentity(
  * through [CredentialStore], so no key material is ever written in the clear.
  */
 interface ClientCertificateStore {
+    /**
+     * Opens [pkcs12] with the user's [passphrase] and, only once it has opened, replaces both
+     * stored halves (the re-wrapped archive and the passphrase generated for it). Any result other
+     * than [CertificateImportResult.Success] writes nothing, so a failed import leaves the identity
+     * already installed in place.
+     */
     fun import(account: Account, pkcs12: ByteArray, passphrase: CharArray): CertificateImportResult
 
+    /**
+     * What the stored identity says about itself, or null when none is installed or the stored copy
+     * will not open. Like [identity], a read deletes nothing.
+     */
     fun info(account: Account): ClientCertificateInfo?
 
     /**
-     * The identity, or null when none is installed. Implementations self-heal: if our own copy no
-     * longer parses (Keystore key rotated, record corrupted) both records are deleted rather than
-     * failing every request from then on.
+     * The identity, or null when none is installed or the stored copy will not open (a Keystore that
+     * refuses for a moment, a key lost in a device restore, one half of the pair missing).
+     *
+     * A read never deletes. A null does not mean "no certificate configured": the Account record
+     * may still name an imported identity whose copy will not open, and both stored halves stay
+     * until [import] replaces them or [remove] takes them.
      */
     fun identity(account: Account): ClientIdentity?
 
+    /** Deletes both stored halves of the imported identity. */
     fun remove(account: Account)
 }
 
@@ -210,7 +233,7 @@ interface CredentialStore {
 }
 
 class CredentialsUnreadableException(cause: Throwable?) :
-    Exception("Credentials can't be read — this happens after restoring a device.", cause)
+    Exception("DAVKeep cannot read the saved Credentials. This happens after a device restore.", cause)
 
 /**
  * Thrown by [AccountStore.create] when an account with this label is already on the device.
@@ -221,7 +244,7 @@ class CredentialsUnreadableException(cause: Throwable?) :
  * that means to update an account it knows exists wants [AccountStore.save].
  */
 class AccountExistsException(val label: String) :
-    Exception("An account named \"$label\" already exists on this device.")
+    Exception("An Account named \"$label\" is already on this phone.")
 
 /** Persistence of the Account record itself, in AccountManager. */
 interface AccountStore {
@@ -250,7 +273,28 @@ interface AccountStore {
     fun disconnect(account: Account)
 
     fun delete(account: Account)
+
+    /**
+     * Rewrites the Account's Collections, and nothing else, through [transform] applied to the list
+     * as it is stored at the moment of the write.
+     *
+     * The transform sees the stored list rather than one a caller read earlier, so two writers that
+     * each change one Collection cannot undo each other: the daily walk merging what it found and a
+     * checkbox tap on the settings screen both land.
+     *
+     * Runs under the store's process-wide record lock, and reads no Credentials.
+     *
+     * @return the list before and after the write, or null when nothing was written: the record is
+     * missing, or the Account is disconnected (its baseUrl is empty), so there is no list to change.
+     */
+    fun updateCollections(
+        account: Account,
+        transform: (List<DavCollection>) -> List<DavCollection>,
+    ): CollectionUpdate?
 }
+
+/** What [AccountStore.updateCollections] found and what it wrote. */
+data class CollectionUpdate(val before: List<DavCollection>, val after: List<DavCollection>)
 
 // ---------------------------------------------------------------- http
 
@@ -263,8 +307,12 @@ interface DavHttpClientFactory {
 }
 
 /**
- * [certificateOffered] reports whether the X509KeyManager alias callback actually fired,
- * which is the only honest answer to "was a certificate sent".
+ * [certificateOffered] reports whether a client certificate was presented: the X509KeyManager chose
+ * the Account's identity for a handshake with its own origin. A callback that fired and declined —
+ * no peer to check, another host, a key type the server did not ask for — sent nothing, so it does
+ * not count. Read it live: a handshake later in the run is what changes the answer.
+ *
+ * The name is kept because stored logs and status records key on `certificateOffered`.
  */
 interface DavHttpClient {
     val okHttp: OkHttpClient
@@ -313,7 +361,7 @@ interface ProviderMapper {
         collection: DavCollection,
         resources: Map<String, String>,
         etags: Map<String, String?>,
-    ): Int
+    ): UpsertResult
 
     /** Only ever called with a listing that completed. */
     fun deleteMissing(account: Account, collection: DavCollection, keepHrefs: Set<String>): Int
@@ -331,12 +379,13 @@ interface ProviderMapper {
     fun pendingChanges(account: Account, collection: DavCollection): List<LocalChange>
 
     /**
-     * The resource's bytes, or null when they cannot be produced.
+     * What step U does with [change]: send the bytes, hold the change back and say why, or refuse
+     * it outright.
      *
      * A [ChangeKind.CREATE] with no UID mints one and persists it before returning, so a retry
      * after a lost answer sends the same name rather than a duplicate.
      */
-    fun serialize(account: Account, collection: DavCollection, change: LocalChange): UploadBody?
+    fun serialize(account: Account, collection: DavCollection, change: LocalChange): UploadResult
 
     /**
      * Stores identity, ETag and `DIRTY=0` in one operation, after the server answered 2xx.
@@ -362,10 +411,11 @@ interface ProviderMapper {
      * `DELETED=0`, `DIRTY=0`, ETag null on every row of the resource: the local edit is given up
      * and the row now waits for the server's version, which this same run fetches onto it.
      *
-     * @param sent whether a body reached the server and this is its answer. A refusal sends
-     * nothing, so a provider that marks the rows it is about to send has nothing marked to match on
-     * and must fall back to what it can still prove — that the row is the dirty one it was told
-     * about. Without this a refused Collection reverts nothing at all, and §7's promise that a
+     * @param sent whether [serialize] ran for [change], so that a provider that marks the rows it
+     * reads has them marked: true for the server's answer to a body, and for a change [serialize]
+     * itself refused. A read-only Collection's refusal never reaches [serialize], so such a provider
+     * has nothing marked to match on and must fall back to what it can still prove — that the row is
+     * the dirty one it was told about. Without this a refused Collection reverts nothing at all, and §7's promise that a
      * read-only Collection gives an edit back becomes silence.
      * @return false when the row moved since [change] was read, in which case **nothing is written**.
      * An edit made while the server was answering is newer than the answer, so giving it up would
@@ -480,3 +530,70 @@ data class LocalChange(
  * step U has nothing to tell the server with.
  */
 data class UploadBody(val text: String, val uid: String, val unchanged: Boolean = false)
+
+/**
+ * What one [ProviderMapper.upsert] batch did.
+ *
+ * [heldBack] counts resources whose rows hold an edit that has not been sent, so the server's copy
+ * was not applied over it; [unreadable] counts bodies the mapper could not parse. Neither is written,
+ * and both are reported so a run that skipped them does not read as one that wrote everything.
+ */
+data class UpsertResult(val written: Int, val heldBack: Int = 0, val unreadable: Int = 0)
+
+/**
+ * Why step U kept a change on the phone instead of sending it.
+ *
+ * [clearsOnRetry] says whether the next run can send it without anything changing on the phone: a
+ * missing stored copy is fetched by the same run, while a body too large to keep a copy of stays too
+ * large.
+ */
+enum class HeldReason(val clearsOnRetry: Boolean) {
+    /** The server's version has not been fetched yet, so there is nothing to patch the edit onto. */
+    NO_STORED_COPY(true),
+
+    /** The resource is too large for the copy a change needs to be kept. */
+    OVERSIZE(false),
+
+    /** The stored copy of the server's version does not parse. */
+    UNREADABLE_COPY(false),
+
+    /** The server keeps this item in one resource with others, and only one can be sent per resource. */
+    SHARED_FILE(false),
+
+    /** The stored copy holds no item to patch. */
+    NO_ITEM(false),
+
+    /** The server's version has no start time that can be read. */
+    NO_START(false),
+
+    /** A new item with no start time, which a calendar resource cannot carry. */
+    NEW_WITHOUT_START(false),
+
+    /**
+     * A change to a meeting that reaches more than its reminders, whose server copy is gone: it can
+     * be neither sent nor undone, because there is no server version to put back.
+     */
+    MEETING_NOT_ON_SERVER(false),
+}
+
+/** Why step U undid a change instead of sending it. */
+enum class RefusedReason {
+    /**
+     * A change to a meeting (an event with an organiser) that reaches more than its reminders: the
+     * server's version is put back. A mapper reports it only for a change with a server copy, and
+     * holds one without a copy as [HeldReason.MEETING_NOT_ON_SERVER] instead.
+     */
+    MEETING,
+}
+
+/** What [ProviderMapper.serialize] decided for one change. */
+sealed interface UploadResult {
+    /** Send these bytes. */
+    data class Send(val body: UploadBody) : UploadResult
+
+    /** Keep the change dirty and on the phone, for [reason]. */
+    data class Held(val reason: HeldReason) : UploadResult
+
+    /** Undo the change and put the server's version back, for [reason]. */
+    data class Refused(val reason: RefusedReason) : UploadResult
+}

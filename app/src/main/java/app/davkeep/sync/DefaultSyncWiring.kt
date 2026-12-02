@@ -38,9 +38,9 @@ internal fun defaultSyncEngineProvider(
     }
 
     // Named once each because §8's walk has to make its requests the way the run would: same client
-    // configuration, same §5 classifier, and the same store — the walk writes the Account's selection
-    // through the part of it that carries no Credentials, and a second instance of the store would be
-    // a second view of the userdata both of them read.
+    // configuration, same §5 classifier, and the same store — the walk merges into the Account's
+    // Collections through `updateCollections`, which reads no Credentials, and a second instance of
+    // the store would be a second view of the userdata both of them read.
     val factory = DavHttpClientFactoryImpl(appContext)
     val classifier = SyncErrorClassifierImpl()
     val store = AccountManagerAccountStore(appContext)

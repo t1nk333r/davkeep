@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.OperationApplicationException
 import android.database.Cursor
 import android.net.Uri
+import android.os.TransactionTooLargeException
 import android.provider.BaseColumns
 import android.provider.ContactsContract
 import android.provider.ContactsContract.CommonDataKinds.Email
@@ -26,17 +27,22 @@ import android.provider.ContactsContract.Groups
 import android.provider.ContactsContract.RawContacts
 import android.provider.ContactsContract.SyncState
 import android.util.Log
-import java.security.MessageDigest
 import java.time.Instant
 import java.util.Locale
 import java.util.UUID
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import app.davkeep.core.ChangeKind
 import app.davkeep.core.CollectionState
 import app.davkeep.core.DavCollection
+import app.davkeep.core.HeldReason
 import app.davkeep.core.LocalChange
 import app.davkeep.core.ProviderMapper
 import app.davkeep.core.RestorePlan
 import app.davkeep.core.UploadBody
+import app.davkeep.core.UploadResult
+import app.davkeep.core.UpsertResult
+import app.davkeep.provider.budgetGroups
+import app.davkeep.provider.writeHalving
 
 /**
  * Writes one Account's address books into `ContactsContract`.
@@ -132,22 +138,92 @@ class ContactsMapper(
         collection: DavCollection,
         resources: Map<String, String>,
         etags: Map<String, String?>,
-    ): Int {
+    ): UpsertResult {
         assertAccountRegistered(account)
 
         val contacts = ArrayList<Resource>()
         val groups = ArrayList<Resource>()
-        var unreadable = 0
+        val total = UpsertStats()
         for ((key, text) in resources) {
             val parsed = parseVCard(text)
             if (parsed == null) {
-                unreadable++
+                total.unreadable++
                 Log.w(LOG_TAG, "${collection.id}: $key did not parse, leaving it for the next run")
                 continue
             }
-            if (parsed.isGroup) groups += Resource(key, text, parsed) else contacts += Resource(key, text, parsed)
+            // The photo is fetched and decoded here, once: a batch that does not fit is built again
+            // for each half it is split into, and each build would otherwise decode every photo again.
+            val resource = Resource(key, text, parsed, resolvePhoto(key, parsed, collection))
+            if (parsed.isGroup) groups += resource else contacts += resource
         }
 
+        // Contacts before groups, so that a group's members are rows by the time its batch reads them,
+        // and in batches a Binder transaction can carry: one batch of a hundred contacts with photos is
+        // a transaction of megabytes, which the provider never sees — it fails in the binder, whole.
+        // The photo is counted at the size the photo row carries, which is the decoded display image.
+        val batches = budgetGroups(contacts + groups, CONTACT_BATCH_BYTES, CONTACT_BATCH_ITEMS) { resource ->
+            2L * resource.text.length + ((resource.photo as? PhotoOutcome.Image)?.bytes?.size ?: 0)
+        }
+        for (batch in batches) writeSplitting(account, collection, batch, etags, total)
+
+        total.log(collection)
+        return UpsertResult(written = total.written, heldBack = total.heldBack, unreadable = total.unreadable)
+    }
+
+    /**
+     * Writes one batch, halving it for as long as it does not fit in one transaction.
+     *
+     * A resource that does not fit even alone is named in logcat by its href — never in the run's log,
+     * which the user shares — and counted unreadable: its ETag is not stored, so the next run is
+     * offered it again.
+     */
+    private fun writeSplitting(
+        account: Account,
+        collection: DavCollection,
+        batch: List<Resource>,
+        etags: Map<String, String?>,
+        total: UpsertStats,
+    ) {
+        // Every attempt reads the rows again at the top of [writeBatch], so a part never relies on
+        // the reading of a group whose reply may have failed after the provider committed it.
+        writeHalving<Resource, Unit>(
+            batch,
+            write = { part, _ ->
+                if (writeBatch(account, collection, part, etags, total)) {
+                    Unit
+                } else {
+                    if (part.size > 1) {
+                        Log.i(LOG_TAG, "${collection.id}: a batch of ${part.size} did not fit in one transaction; splitting it")
+                    }
+                    null
+                }
+            },
+            alone = { resource ->
+                Log.w(LOG_TAG, "${collection.id}: ${resource.key} does not fit in one transaction, leaving it for the next run")
+                total.unreadable++
+            },
+            plus = { _, _ -> },
+        )
+    }
+
+    /**
+     * One batch: the rows it can mean, its operations, the commit, and the passes that read what the
+     * commit wrote. Its numbers reach [total] only once the batch is on disk.
+     *
+     * @return false when the batch does not fit in one transaction. Usually nothing of it was written,
+     * because the binder refused the parcel before the provider saw an operation, but the same
+     * exception comes when only the reply does not fit, after the batch committed. Either way the
+     * next attempt reads the rows again before it builds anything.
+     */
+    private fun writeBatch(
+        account: Account,
+        collection: DavCollection,
+        batch: List<Resource>,
+        etags: Map<String, String?>,
+        total: UpsertStats,
+    ): Boolean {
+        val contacts = batch.filterNot { it.parsed.isGroup }
+        val groups = batch.filter { it.parsed.isGroup }
         val dataUri = Data.CONTENT_URI.forSyncAdapter(account)
         val rawContactsUri = RawContacts.CONTENT_URI.forSyncAdapter(account)
         val groupsUri = Groups.CONTENT_URI.forSyncAdapter(account)
@@ -157,8 +233,7 @@ class ContactsMapper(
         // batch a second time.
         fun assemble(known: KnownRows): Assembly {
             val stats = UpsertStats()
-            stats.unreadable = unreadable
-            val batch = ArrayList<ContentProviderOperation>()
+            val operations = ArrayList<ContentProviderOperation>()
 
             // Pass 1: contacts, with their ETags, in the rows that carry them. Nothing else in the
             // batch may point at a contact that does not exist yet.
@@ -167,11 +242,14 @@ class ContactsMapper(
             val photoContacts = ArrayList<RowRef>()
             for (resource in contacts) {
                 val ref = appendContact(
-                    account, collection, resource, etags[resource.key], dataUri, rawContactsUri, batch, stats, known,
+                    account, collection, resource, etags[resource.key], dataUri, rawContactsUri, operations, stats, known,
                     photoContacts,
                 ) ?: continue
                 writtenContacts += resource to ref
-                resource.parsed.uid?.let { contactsByUid[it] = ref }
+                stats.appended++
+                // Keyed by the spelling a member reference is matched on, so `UID:urn:uuid:x` is found
+                // by `MEMBER:x` and the other way round.
+                resource.parsed.uid?.let { contactsByUid[memberUid(it)] = ref }
             }
 
             // Pass 2: groups, which memberships need a row id for.
@@ -179,8 +257,9 @@ class ContactsMapper(
             val groupsByTitle = HashMap<String, RowRef>()
             for (resource in groups) {
                 val ref =
-                    appendGroup(account, collection, resource, etags[resource.key], dataUri, groupsUri, batch, known)
+                    appendGroup(account, collection, resource, etags[resource.key], dataUri, groupsUri, operations, known)
                 writtenGroups += resource to ref
+                stats.appended++
                 resource.parsed.displayName?.let { groupsByTitle[it.lowercase(Locale.ROOT)] = ref }
             }
 
@@ -195,7 +274,7 @@ class ContactsMapper(
                         unresolved += DeferredMembership(MEMBERSHIP_FROM_CATEGORIES, contact = ref, groupTitle = category)
                         continue
                     }
-                    batch += membershipOperation(dataUri, ref, group, MEMBERSHIP_FROM_CATEGORIES)
+                    operations += membershipOperation(dataUri, ref, group, MEMBERSHIP_FROM_CATEGORIES)
                     stats.memberships++
                 }
             }
@@ -210,13 +289,12 @@ class ContactsMapper(
                         unresolved += DeferredMembership(MEMBERSHIP_FROM_GROUP, contactUid = uid, group = group)
                         continue
                     }
-                    batch += membershipOperation(dataUri, contact, group, MEMBERSHIP_FROM_GROUP)
+                    operations += membershipOperation(dataUri, contact, group, MEMBERSHIP_FROM_GROUP)
                     stats.memberships++
                 }
             }
 
-            stats.items = contacts.size + groups.size
-            return Assembly(batch, photoContacts, unresolved, stats)
+            return Assembly(operations, photoContacts, unresolved, stats)
         }
 
         // The rows this Collection already holds, for every name this batch asks about, read once for
@@ -227,36 +305,43 @@ class ContactsMapper(
         var known = knownRows(account, collection, contacts, groups)
         var assembly = assemble(known)
 
-        // Nothing to write is a real outcome — every resource may have failed to parse — and an
-        // empty batch is not something the framework accepts.
+        // Nothing to write is a real outcome — every resource may hold an edit — and an empty batch is
+        // not something the framework accepts.
         if (assembly.batch.isEmpty()) {
-            assembly.stats.log(collection)
-            return assembly.stats.items
+            total.add(assembly.stats)
+            return true
         }
 
         // Re-checked here and not only at the start: a long first sync is exactly when a user is
         // most likely to remove the Account, and the rows of an Account that no longer exists are
         // rows the provider reaps.
         assertAccountRegistered(account)
-        val results = try {
-            resolver.applyBatch(authority, assembly.batch)
-        } catch (e: OperationApplicationException) {
-            // One row moved between the snapshot and the batch, and the provider rolls a batch back
-            // whole: giving up here would lose a listing's worth of resources to a single keystroke.
-            // The snapshot is read again and the batch rebuilt around what the rows are now — the row
-            // that moved is dirty or deleted, so `appendContact` holds it back rather than guarding on
-            // it again — and a second failure is a race this run cannot win.
-            Log.i(LOG_TAG, "${collection.id}: a contact moved while the batch was built, rebuilding it once: $e")
-            known = knownRows(account, collection, contacts, groups)
-            assembly = assemble(known)
-            if (assembly.batch.isEmpty()) {
-                emptyArray()
-            } else {
-                assertAccountRegistered(account)
+        val results: Array<ContentProviderResult> = try {
+            try {
                 resolver.applyBatch(authority, assembly.batch)
+            } catch (e: OperationApplicationException) {
+                // One row moved between the snapshot and the batch, and the provider rolls a batch
+                // back whole: giving up here would lose a listing's worth of resources to a single
+                // keystroke. The snapshot is read again and the batch rebuilt around what the rows are
+                // now — the row that moved is dirty or deleted, so `appendContact` holds it back rather
+                // than guarding on it again — and a second failure is a race this run cannot win.
+                Log.i(LOG_TAG, "${collection.id}: a contact moved while the batch was built, rebuilding it once: $e")
+                known = knownRows(account, collection, contacts, groups)
+                assembly = assemble(known)
+                if (assembly.batch.isEmpty()) {
+                    emptyArray()
+                } else {
+                    assertAccountRegistered(account)
+                    resolver.applyBatch(authority, assembly.batch)
+                }
             }
+        } catch (e: TransactionTooLargeException) {
+            return false
         }
         val stats = assembly.stats
+        // Counted now and not while the batch was built: a resource is written when its operations
+        // are on disk, and a batch that was rolled back and rebuilt counts the attempt that committed.
+        stats.written = stats.appended
 
         // Pass 2a: the photo rows this batch wrote now hold bytes the provider re-encoded, and a
         // digest of those bytes is what the next upload compares against to tell a photo the user
@@ -290,8 +375,8 @@ class ContactsMapper(
             resolver.applyBatch(authority, reconciliation)
         }
 
-        stats.log(collection)
-        return stats.items
+        total.add(stats)
+        return true
     }
 
     override fun deleteMissing(account: Account, collection: DavCollection, keepHrefs: Set<String>): Int {
@@ -352,6 +437,7 @@ class ContactsMapper(
 
     override fun pendingChanges(account: Account, collection: DavCollection): List<LocalChange> {
         assertAccountRegistered(account)
+        purgeUnsentTombstones(account, collection)
         adoptPhotoBaselines(account, collection)
         // Deletions first, then creates, then updates. A deletion goes first so that a contact deleted
         // and added again does not meet its own old href on the server; creates before updates so that
@@ -377,6 +463,25 @@ class ContactsMapper(
         )
     }
 
+
+    /**
+     * Really deletes the contacts deleted on this phone that no server has ever held.
+     *
+     * A contact made on the phone and deleted before its first upload is a tombstone with no
+     * `SOURCE_ID`: there is no resource to send a `DELETE` for, so no query below names it, and the
+     * provider keeps it — invisible, but counted in the account and carried in every backup — for
+     * good. The sync-adapter URI is what makes this a real delete rather than another tombstone.
+     */
+    private fun purgeUnsentTombstones(account: Account, collection: DavCollection) {
+        val purged = resolver.delete(
+            RawContacts.CONTENT_URI.forSyncAdapter(account),
+            accountSelection(UNSENT_TOMBSTONES),
+            accountArgs(account),
+        )
+        if (purged > 0) {
+            Log.i(LOG_TAG, "${collection.id}: removed $purged contact(s) deleted on this phone before any upload")
+        }
+    }
 
     /**
      * Gives a baseline to a clean contact that has none, before anything it holds can be uploaded.
@@ -480,11 +585,11 @@ class ContactsMapper(
         return found
     }
 
-    override fun serialize(account: Account, collection: DavCollection, change: LocalChange): UploadBody? {
-        assertAccountRegistered(account)
+    override fun serialize(account: Account, collection: DavCollection, change: LocalChange): UploadResult {
         // A tombstone has no bytes: the engine sends DELETE against change.key, and only asks for a
         // body for a create or an edit.
-        if (change.kind == ChangeKind.DELETE) return null
+        if (change.kind == ChangeKind.DELETE) return UploadResult.Send(UploadBody("", change.uid.orEmpty()))
+        assertAccountRegistered(account)
 
         val uid = change.uid ?: if (change.kind == ChangeKind.CREATE) mintUid(account, change.rowId) else null
         val bytes = patchContact(
@@ -497,11 +602,13 @@ class ContactsMapper(
         )
         if (bytes == null) {
             // The row keeps its copy, so the next run is offered the same edit; uploading from the rows
-            // alone would send a vCard without everything the copy is holding.
+            // alone would send a vCard without everything the copy is holding. A contact with no copy
+            // at all is built from its rows and never lands here, and nothing caps a contact's copy,
+            // so a copy that will not parse is the one way to be held.
             Log.w(LOG_TAG, "${collection.id}: contact ${change.rowId} does not parse, leaving it for the next run")
-            return null
+            return UploadResult.Held(HeldReason.UNREADABLE_COPY)
         }
-        return UploadBody(bytes.text, bytes.uid.orEmpty(), unchanged = bytes.unchanged)
+        return UploadResult.Send(UploadBody(bytes.text, bytes.uid.orEmpty(), unchanged = bytes.unchanged))
     }
 
     /**
@@ -781,8 +888,9 @@ class ContactsMapper(
      * The UID for a contact made on the phone, minted once and stored before the first attempt.
      *
      * Stored first so that a `PUT` whose answer was lost is retried under the same name rather than
-     * making a second contact. Bare, not `urn:uuid:`: the read path stores a `UID` exactly as it was
-     * given and strips that prefix from a `MEMBER` reference, so either spelling resolves to this row.
+     * making a second contact. Bare, not `urn:uuid:`: a `UID` is stored exactly as it was given, and
+     * a membership is matched on [memberUid] of both sides, so a group naming this contact as
+     * `MEMBER:urn:uuid:x` or as `X-ADDRESSBOOKSERVER-MEMBER:x` resolves to this row either way.
      */
     private fun mintUid(account: Account, rowId: Long): String {
         val uid = UUID.randomUUID().toString()
@@ -816,11 +924,14 @@ class ContactsMapper(
      */
     private fun dataRows(account: Account, rowId: Long): List<DataRow> {
         val rows = ArrayList<DataRow>()
+        // The kinds the patch reads from elsewhere are left out: the stored copy is the source, the
+        // photo is [photoEdit]'s and a membership is [categoryEdit]'s. Projected here they would only
+        // carry the copy's whole text and the photo's blob through a CursorWindow for nothing.
         resolver.query(
             Data.CONTENT_URI.forSyncAdapter(account),
             arrayOf(Data.MIMETYPE, Data.SYNC1) + DATA_COLUMNS,
-            "${Data.RAW_CONTACT_ID}=?",
-            arrayOf(rowId.toString()),
+            "${Data.RAW_CONTACT_ID}=? AND ${Data.MIMETYPE} NOT IN (?, ?, ?)",
+            arrayOf(rowId.toString(), VCARD_MIME_TYPE, Photo.CONTENT_ITEM_TYPE, GroupMembership.CONTENT_ITEM_TYPE),
             null,
         )?.use { cursor ->
             val indices = DATA_COLUMNS.map { cursor.getColumnIndexOrThrow(it) }
@@ -845,7 +956,8 @@ class ContactsMapper(
      * question being asked.
      *
      * A row without a baseline, or one whose bytes no longer hash to it, is rebuilt from the display
-     * photo. A row that is gone takes the source's property with it.
+     * photo. A row that is gone takes the source's property with it when a photo was there to go —
+     * the baseline is a digest — and keeps it when the phone never held one.
      *
      * The baseline used to be the row's `DATA_VERSION`, which was wrong in a way no reading of the
      * code showed: AOSP's `data_updated` trigger increments `data_version` on *every* update of a
@@ -869,8 +981,6 @@ class ContactsMapper(
             arrayOf(rowId.toString(), Photo.CONTENT_ITEM_TYPE),
             null,
         )?.use { cursor -> cursor.moveToFirst() } ?: false
-        // No row at all: the photo is gone, and so is the source's property.
-        if (!present) return PhotoEdit.Dropped
         val baseline = resolver.query(
             RawContacts.CONTENT_URI.forSyncAdapter(account),
             arrayOf(RawContacts.SYNC4),
@@ -878,24 +988,14 @@ class ContactsMapper(
             arrayOf(rowId.toString()),
             null,
         )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-        val bytes = displayPhotoBytes(account, rowId)
-        if (bytes == null) {
-            // A photo this app cannot spell is not a reason to delete one the user did not touch.
+        val bytes = if (present) displayPhotoBytes(account, rowId) else null
+        if (present && bytes == null) {
             Log.w(LOG_TAG, "contact $rowId: photo bytes are not readable, keeping the server's photo")
-            return PhotoEdit.Kept
         }
-        if (baseline != null && baseline == photoDigest(bytes)) return PhotoEdit.Kept
-        return PhotoEdit.Rebuilt(bytes)
+        // The rules are [photoDecision]'s, and a missing row is a deletion only where there was a
+        // photo to delete.
+        return photoDecision(present, baseline, bytes)
     }
-
-    /**
-     * The photo bytes' identity, as stored in `RawContacts.SYNC4`.
-     *
-     * SHA-256 and not the provider's own bookkeeping: a digest of the bytes is unchanged by the
-     * writes this app makes around them, which is exactly what the previous baseline was not.
-     */
-    private fun photoDigest(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     /**
      * The bytes of the display photo, or null when there are none to read.
@@ -1106,11 +1206,18 @@ class ContactsMapper(
             return null
         }
 
+        val photo = photoRow(resource, stats)
         val sync = ContentValues().apply {
             put(RawContacts.SOURCE_ID, resource.key)
             put(RawContacts.SYNC3, collection.id)
             put(RawContacts.SYNC1, resource.parsed.uid)
             if (etag != null) put(RawContacts.SYNC2, etag) else putNull(RawContacts.SYNC2)
+            // A contact this write gives no photo row has no photo on the phone, whatever its vCard
+            // says: a link off the Origin, a link nobody fetched and bytes that do not decode all land
+            // here. Recorded as such, a later upload keeps the server's PHOTO instead of reading the
+            // missing row as a photo the user deleted. A photo row's own digest is written after the
+            // commit, by [refreshPhotoBaselines].
+            if (photo == null) put(RawContacts.SYNC4, NO_PHOTO)
             // What the server says is not an edit waiting to be uploaded.
             put(RawContacts.DIRTY, 0)
         }
@@ -1155,7 +1262,7 @@ class ContactsMapper(
         for (row in resource.parsed.rows) {
             batch += dataInsert(dataUri, ref, row)
         }
-        photoRow(resource, collection, stats)?.let { bytes ->
+        photo?.let { bytes ->
             batch += ContentProviderOperation.newInsert(dataUri)
                 .withValue(Data.MIMETYPE, Photo.CONTENT_ITEM_TYPE)
                 .withValue(Photo.PHOTO, bytes)
@@ -1215,12 +1322,25 @@ class ContactsMapper(
             // This group's previous members are replaced rather than added to: a member the server
             // has since taken out of the group must not stay in it. Only this direction's rows are
             // touched, so the memberships the contacts' own categories produced are left alone.
-            batch += ContentProviderOperation.newDelete(dataUri)
-                .withSelection(
-                    "${Data.MIMETYPE}=? AND ${GroupMembership.GROUP_ROW_ID}=? AND ${Data.DATA2}=?",
-                    arrayOf(GroupMembership.CONTENT_ITEM_TYPE, existing.toString(), MEMBERSHIP_FROM_GROUP),
-                )
-                .build()
+            //
+            // A listed member whose own edit is still pending keeps the row it has: the batch below
+            // writes no new membership for it, so deleting the old one would take the contact out of
+            // a group the server still lists it in, until some later run happened to put it back.
+            val pending = resource.parsed.members
+                .mapNotNull { uid -> known.contactIdsByUid[uid]?.takeIf { it.pending }?.id }
+                .distinct()
+            // A group with more pending members than one statement can name is left as it is this
+            // run, which keeps a stale member rather than dropping a current one.
+            if (pending.size <= SQL_VARIABLES_PER_STATEMENT) {
+                val keep = if (pending.isEmpty()) "" else " AND ${Data.RAW_CONTACT_ID} NOT IN (${pending.joinToString(",") { "?" }})"
+                batch += ContentProviderOperation.newDelete(dataUri)
+                    .withSelection(
+                        "${Data.MIMETYPE}=? AND ${GroupMembership.GROUP_ROW_ID}=? AND ${Data.DATA2}=?$keep",
+                        arrayOf(GroupMembership.CONTENT_ITEM_TYPE, existing.toString(), MEMBERSHIP_FROM_GROUP) +
+                            pending.map { it.toString() },
+                    )
+                    .build()
+            }
             RowRef.existing(existing)
         }
     }
@@ -1305,66 +1425,92 @@ class ContactsMapper(
      * at rest and a future upload able to send back more than it was given.
      *
      * DATA2 and DATA3 are the summary and detail columns `res/xml/contacts.xml` declares for this
-     * data kind, so the row has something short and honest to show: where the contact came from.
+     * data kind, so the row has something short and honest to show: where the contact came from —
+     * the address book's name, and the server's host. Not the href, which is a path nobody reads, and
+     * not the Collection id, which is this app's own and means nothing to a person.
      */
     private fun verbatimRow(resource: Resource, collection: DavCollection): DataRow =
         DataRow(
             VCARD_MIME_TYPE,
             mapOf(
                 Data.DATA1 to resource.text,
-                Data.DATA2 to (collection.displayName ?: collection.id),
-                Data.DATA3 to resource.key,
+                Data.DATA2 to collectionLabel(collection),
+                Data.DATA3 to collection.url.toHttpUrlOrNull()?.host,
             ),
         )
 
     /**
-     * The bytes for the photo row, from bytes the vCard carries or from a URL it points at.
-     *
-     * The bytes written are the display-size image: the provider derives both the thumbnail and the
-     * display photo file from them, and only creates that file when what it is given is larger than
-     * a thumbnail.
+     * What a person calls the address book: its display name, or the last segment of its URL, which
+     * is the name a server that publishes none gave it.
      */
-    private fun photoRow(resource: Resource, collection: DavCollection, stats: UpsertStats): ByteArray? {
-        val source = resource.parsed.photo ?: return null
-        val bytes = when (source) {
-            is PhotoSource.Inline -> source.bytes
-            is PhotoSource.Link -> linkedPhotoBytes(source, collection, resource.key, stats) ?: return null
+    private fun collectionLabel(collection: DavCollection): String =
+        collection.displayName?.takeIf { it.isNotBlank() }
+            ?: collection.url.toHttpUrlOrNull()?.pathSegments?.lastOrNull { it.isNotBlank() }
+            ?: collection.id
+
+    /**
+     * The bytes for the photo row, as [resolvePhoto] worked them out for [resource].
+     *
+     * The counts go to [stats] here, once per attempt at a batch, because only the stats of the
+     * attempt that committed reach the run: a photo that was skipped is counted once however many
+     * times its batch was built.
+     */
+    private fun photoRow(resource: Resource, stats: UpsertStats): ByteArray? = when (val photo = resource.photo) {
+        is PhotoOutcome.Image -> photo.bytes
+        PhotoOutcome.None -> null
+        PhotoOutcome.Foreign -> {
+            stats.foreignPhotos++
+            null
         }
-        val image = PhotoImages.toDisplayPhoto(bytes, displayPhotoDimension())
-        if (image == null) {
+        PhotoOutcome.Unfetched -> {
+            stats.unfetchedPhotos++
+            null
+        }
+        PhotoOutcome.Undecodable -> {
             stats.unreadablePhotos++
-            Log.w(LOG_TAG, "${collection.id}/${resource.key}: photo does not decode, skipping it")
-            return null
+            null
         }
-        return image
     }
 
     /**
-     * Fetches a photo the vCard only points at.
+     * The photo row's bytes, from bytes the vCard carries or from a URL it points at.
+     *
+     * The bytes are the display-size image: the provider derives both the thumbnail and the display
+     * photo file from them, and only creates that file when what it is given is larger than a
+     * thumbnail.
+     */
+    private fun resolvePhoto(key: String, parsed: ParsedVCard, collection: DavCollection): PhotoOutcome {
+        val bytes = when (val source = parsed.photo ?: return PhotoOutcome.None) {
+            is PhotoSource.Inline -> source.bytes
+            is PhotoSource.Link -> when (val linked = linkedPhotoBytes(source, collection, key)) {
+                is PhotoOutcome.Image -> linked.bytes
+                else -> return linked
+            }
+        }
+        val image = PhotoImages.toDisplayPhoto(bytes, displayPhotoDimension())
+        if (image == null) {
+            Log.w(LOG_TAG, "${collection.id}/$key: photo does not decode, skipping it")
+            return PhotoOutcome.Undecodable
+        }
+        return PhotoOutcome.Image(image)
+    }
+
+    /**
+     * Fetches a photo the vCard only points at, and returns its raw bytes as [PhotoOutcome.Image].
      *
      * The URL is data the server chose, so it is fetched only when it names the same Origin as the
      * Collection: anything else would send this Account's Credentials to a host the data itself
      * named. A URL that fails that test is skipped and counted — never fetched, and never quietly
      * treated as though the vCard had no photo.
      */
-    private fun linkedPhotoBytes(
-        source: PhotoSource.Link,
-        collection: DavCollection,
-        key: String,
-        stats: UpsertStats,
-    ): ByteArray? {
+    private fun linkedPhotoBytes(source: PhotoSource.Link, collection: DavCollection, key: String): PhotoOutcome {
         val target = PhotoImages.resolve(collection.url, source.reference)
         if (target == null || !PhotoImages.isSameOrigin(collection.url, target)) {
-            stats.foreignPhotos++
             Log.w(LOG_TAG, "${collection.id}/$key: refusing a photo that is not on the Origin")
-            return null
+            return PhotoOutcome.Foreign
         }
-        val fetcher = photoFetcher
-        if (fetcher == null) {
-            stats.unfetchedPhotos++
-            return null
-        }
-        return fetcher.fetch(target.toString())
+        val fetcher = photoFetcher ?: return PhotoOutcome.Unfetched
+        return fetcher.fetch(target.toString())?.let { PhotoOutcome.Image(it) } ?: PhotoOutcome.None
     }
 
     // ------------------------------------------------------------------ lookups
@@ -1390,17 +1536,20 @@ class ContactsMapper(
             contactIdsBySourceId = contactsByName(
                 rawContactsUri,
                 RawContacts.SOURCE_ID,
-                visibleContactsSelection(),
+                contactsIncludingTombstonesSelection(),
                 scope,
                 contacts.map { it.key },
             ),
-            // A group's MEMBER names a contact by its vCard UID, which this class stores in SYNC1.
+            // A group's MEMBER names a contact by its vCard UID, which this class stores in SYNC1
+            // exactly as the contact's card spelled it. A member reference has had `urn:uuid:` taken
+            // off, so both spellings are asked for and the answers keyed the way members are.
             contactIdsByUid = contactsByName(
                 rawContactsUri,
                 RawContacts.SYNC1,
-                visibleContactsSelection(),
+                contactsIncludingTombstonesSelection(),
                 scope,
-                groups.flatMap { it.parsed.members }.distinct(),
+                groups.flatMap { it.parsed.members }.distinct().flatMap { listOf(it, "urn:uuid:$it") },
+                keyOf = ::memberUid,
             ),
             groupIdsBySourceId = idsByName(
                 groupsUri,
@@ -1455,6 +1604,8 @@ class ContactsMapper(
         selection: String,
         scopeArgs: Array<String>,
         names: List<String>,
+        /** The key a row is filed under, from the value [column] holds. */
+        keyOf: (String) -> String = { it },
     ): Map<String, KnownContact> {
         if (names.isEmpty()) return emptyMap()
         val contacts = HashMap<String, KnownContact>()
@@ -1468,7 +1619,7 @@ class ContactsMapper(
         ) { cursor ->
             val name = cursor.getString(1) ?: return@eachNamedRow
             contacts.putIfAbsent(
-                name,
+                keyOf(name),
                 KnownContact(
                     cursor.getLong(0),
                     pending = cursor.getLong(2) != 0L || cursor.getLong(3) != 0L,
@@ -1584,7 +1735,7 @@ class ContactsMapper(
      * [upsert], which would otherwise insert a second contact beside the row whose href it is writing
      * — the row it cannot see being a row the user deleted, whose upload has not run yet.
      */
-    private fun visibleContactsSelection(): String =
+    private fun contactsIncludingTombstonesSelection(): String =
         "${RawContacts.ACCOUNT_NAME}=? AND ${RawContacts.ACCOUNT_TYPE}=? AND ${RawContacts.SYNC3}=? " +
             "AND ${RawContacts.SOURCE_ID} IS NOT NULL"
 
@@ -1644,8 +1795,36 @@ class ContactsMapper(
         }
     }
 
-    /** One resource of a batch: the key it is known by, its text, and what the text says. */
-    private class Resource(val key: String, val text: String, val parsed: ParsedVCard)
+    /**
+     * One resource of a batch: the key it is known by, its text, and what the text says.
+     *
+     * [photo] is worked out once, in [upsert], so a batch that is split or rebuilt does not fetch or
+     * decode it again. A resource built only for its verbatim row has none.
+     */
+    private class Resource(
+        val key: String,
+        val text: String,
+        val parsed: ParsedVCard,
+        val photo: PhotoOutcome = PhotoOutcome.None,
+    )
+
+    /** What a resource's `PHOTO` came to on this phone. */
+    private sealed interface PhotoOutcome {
+        /** The display-size image the photo row carries. */
+        class Image(val bytes: ByteArray) : PhotoOutcome
+
+        /** No photo, or a fetch that brought nothing back. */
+        data object None : PhotoOutcome
+
+        /** A link off the Collection's Origin, which is never fetched. */
+        data object Foreign : PhotoOutcome
+
+        /** A link on the Origin with no fetcher to follow it. */
+        data object Unfetched : PhotoOutcome
+
+        /** Bytes that do not decode as an image. */
+        data object Undecodable : PhotoOutcome
+    }
 
     /** A membership whose other end the batch could not name, kept for the reconciliation pass. */
     private class DeferredMembership(
@@ -1672,7 +1851,9 @@ class ContactsMapper(
 
     /** What one [upsert] did, in the numbers that make a sync readable in a log. */
     private class UpsertStats {
-        var items = 0
+        /** Resources whose operations a batch carries; [written] once that batch committed. */
+        var appended = 0
+        var written = 0
         var memberships = 0
         var unmappedProperties = 0
         var unresolvedMemberships = 0
@@ -1682,10 +1863,23 @@ class ContactsMapper(
         var unfetchedPhotos = 0
         var heldBack = 0
 
+        /** Folds a committed batch's numbers into the call's. */
+        fun add(other: UpsertStats) {
+            written += other.written
+            memberships += other.memberships
+            unmappedProperties += other.unmappedProperties
+            unresolvedMemberships += other.unresolvedMemberships
+            unreadable += other.unreadable
+            foreignPhotos += other.foreignPhotos
+            unreadablePhotos += other.unreadablePhotos
+            unfetchedPhotos += other.unfetchedPhotos
+            heldBack += other.heldBack
+        }
+
         fun log(collection: DavCollection) {
             Log.i(
                 LOG_TAG,
-                "${collection.id}: $items items, $memberships memberships, " +
+                "${collection.id}: $written items, $memberships memberships, " +
                     "$unmappedProperties unmapped properties, $unresolvedMemberships unresolved " +
                     "memberships, $unreadable unreadable, $foreignPhotos photos off the Origin, " +
                     "$unreadablePhotos photos that do not decode, $unfetchedPhotos photos not fetched, " +
@@ -1765,11 +1959,17 @@ class ContactsMapper(
             "${RawContacts.SYNC4} IS NULL AND ${RawContacts.DIRTY}=0 AND ${RawContacts.DELETED}=0 " +
                 "AND ${RawContacts.SOURCE_ID} IS NOT NULL"
 
+        /** Contacts deleted on the phone before any server held them: nothing to send, nothing to keep. */
+        const val UNSENT_TOMBSTONES = "${RawContacts.DELETED}=1 AND ${RawContacts.SOURCE_ID} IS NULL"
+
         /**
-         * Stands for "this contact has no photo" in `SYNC4`. A real digest is 64 hex characters, so
-         * the two can never be confused, and a photo added later cannot hash to it.
+         * Where an upsert batch is closed, in estimated parcel bytes: a little under a third of the
+         * 1 MiB Binder transaction, which every other transaction in flight shares.
          */
-        const val NO_PHOTO = "none"
+        const val CONTACT_BATCH_BYTES = 300L * 1024L
+
+        /** And at most this many resources, whatever their size: each one is a dozen operations. */
+        const val CONTACT_BATCH_ITEMS = 100
 
         /**
          * Baseline writes per batch. Each operation parcels a sync-adapter URI, a selection and its

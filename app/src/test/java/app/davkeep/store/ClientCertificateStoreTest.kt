@@ -15,20 +15,24 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import javax.security.auth.x500.X500Principal
+import android.accounts.Account
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import app.davkeep.core.CredentialStore
+import app.davkeep.core.CredentialsUnreadableException
 
 /**
  * The archive handling underneath [ClientCertificateStoreImpl], on throwaway archives built here:
  * a file that is not a PKCS#12 is told apart from a passphrase that does not fit, and what the app
  * stores is not protected by the passphrase the user typed.
  *
- * Only [Pkcs12] is exercised, which is the half that decides those two things. The rest of the store
- * is account plumbing around an `android.accounts.Account` and a [CredentialStore], neither of which
- * a JVM unit test can stand up.
+ * [Pkcs12] is the half that decides those two things. The store itself is exercised only where the
+ * answer does not need the platform: a stored copy that will not open is never deleted by a read,
+ * which a [CredentialStore] held in memory can show without the Keystore.
  */
 class ClientCertificateStoreTest {
 
@@ -105,6 +109,35 @@ class ClientCertificateStoreTest {
         assertArrayEquals(arrayOf(archive.certificate), stored.chain)
     }
 
+    /**
+     * A read never deletes. The Keystore can refuse for a moment, and a copy deleted then is a
+     * certificate the user has to find and import again for nothing.
+     */
+    @Test
+    fun `an unreadable read leaves both records in place`() {
+        val credentials = InMemoryCredentials(
+            mapOf(ImportedCertificateSecrets.ARCHIVE to "sealed", ImportedCertificateSecrets.PASSPHRASE to "sealed"),
+            unreadable = setOf(ImportedCertificateSecrets.ARCHIVE),
+        )
+        val store = ClientCertificateStoreImpl(credentials)
+        val account = Account("dav", "app.davkeep")
+
+        assertNull(store.info(account))
+        assertNull(store.identity(account))
+
+        assertEquals(setOf(ImportedCertificateSecrets.ARCHIVE, ImportedCertificateSecrets.PASSPHRASE), credentials.keys)
+        assertTrue("nothing was removed", credentials.removed.isEmpty())
+    }
+
+    @Test
+    fun `half an identity reads as none and is left for an import to replace`() {
+        val credentials = InMemoryCredentials(mapOf(ImportedCertificateSecrets.ARCHIVE to "sealed"))
+        val store = ClientCertificateStoreImpl(credentials)
+
+        assertNull(store.identity(Account("dav", "app.davkeep")))
+        assertEquals(setOf(ImportedCertificateSecrets.ARCHIVE), credentials.keys)
+    }
+
     @Test
     fun `an expired certificate is described as expired and still read`() {
         val now = System.currentTimeMillis()
@@ -118,6 +151,38 @@ class ClientCertificateStoreTest {
         val info = Pkcs12.describe((content as Pkcs12Content.Identity).chain, now)
         assertTrue(info.expired)
         assertEquals(archive.certificate.notAfter.time, info.notAfter)
+    }
+}
+
+/**
+ * A [CredentialStore] in memory, whose [unreadable] keys throw as a Keystore that lost its key does.
+ * It ignores the Account: every test here is about one.
+ */
+private class InMemoryCredentials(
+    initial: Map<String, String>,
+    private val unreadable: Set<String> = emptySet(),
+) : CredentialStore {
+    private val values = HashMap(initial)
+    val removed = ArrayList<String>()
+    val keys: Set<String> get() = values.keys.toSet()
+
+    override fun put(account: Account, key: String, secret: String) {
+        values[key] = secret
+    }
+
+    override fun get(account: Account, key: String): String? {
+        if (key in unreadable && key in values) throw CredentialsUnreadableException(null)
+        return values[key]
+    }
+
+    override fun remove(account: Account, key: String) {
+        removed += key
+        values.remove(key)
+    }
+
+    override fun clear(account: Account) {
+        removed += values.keys
+        values.clear()
     }
 }
 

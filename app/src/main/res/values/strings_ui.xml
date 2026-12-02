@@ -1,117 +1,158 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
+    <!--
+      Writing rules for every string here: whole sentences in plain words and the active voice. No
+      dashes, semicolons or curly quotes. A colon only in a "Label: value" evidence line. Names of
+      Accounts and Collections go in straight double quotes. In sentences the glossary terms Account,
+      Collection, Credentials and Header start with a capital. In labels (buttons, titles, menus,
+      chips, switches, hints) they are lowercase. Every count is a plural with a "one" form.
+    -->
+
     <!-- Account setup -->
 
-    <string name="field_base_url">Base URL (required)</string>
+    <string name="field_base_url">Server address</string>
     <string name="field_label">Label</string>
-    <string name="label_note">Defaults to the host. Identifies the account.</string>
-    <string name="label_locked">The label identifies the account. To configure the same server twice, remove this account first.</string>
-    <string name="label_taken">An account with this label already exists.</string>
-    <string name="url_cleartext">http:// is not encrypted. Headers, the password, and everything this account syncs can be read on the network — fine on a network you trust, and never on one you do not.</string>
+    <string name="label_note">The label names this Account on this phone. If you leave it empty, DAVKeep uses the server\'s host name.</string>
+    <string name="label_locked">The label names this Account on this phone. It cannot be changed.</string>
+    <string name="label_taken">An Account with this label is already on this phone. Choose another label.</string>
+    <string name="url_cleartext">This address uses http://, which is not encrypted. Anyone on the network can read the Headers, the password and everything this Account syncs. Use it only on a network you trust.</string>
     <string name="section_server">Server</string>
-    <!-- The three sections below are folded behind this one. URL and label are all most accounts
-         need; the rest is a long page to scroll past on the way to Save. -->
-    <string name="section_advanced">Advanced</string>
-    <string name="advanced_note">Headers, client certificate, the username and password.</string>
+    <!-- The three sections below are folded behind this one. The address and the label are all most
+         Accounts need, and the rest is a long page to scroll past on the way to Save. -->
+    <string name="section_advanced">Sign-in</string>
+    <string name="advanced_note">Add Headers, a client certificate or a username and password if your server or proxy asks for them.</string>
     <string name="section_headers">Headers</string>
-    <string name="headers_note">Sent on every request. Values are secrets: replaceable, never shown again. Empty row keeps the stored value.</string>
+    <string name="headers_note">DAVKeep sends these Headers with every request. It never shows a saved value again. Type a new value to replace one.</string>
     <string name="add_header">Add header</string>
     <string name="header_name">Name</string>
-    <string name="header_value">Value (secret)</string>
+    <string name="header_value">Value</string>
     <string name="remove_header">Remove header</string>
-    <string name="cloudflare_shortcut">Cloudflare Access</string>
+    <string name="cloudflare_shortcut">Add Cloudflare Access headers</string>
     <string name="section_certificate">Client certificate</string>
     <string name="no_certificate">No certificate selected</string>
     <string name="choose_certificate">Choose from KeyChain</string>
     <string name="import_certificate">Import a .p12 file</string>
     <string name="clear_certificate">Clear certificate</string>
-    <string name="certificate_note">Alternatives, not both: the KeyChain keeps the key, an imported file is re-encrypted here.</string>
+    <string name="certificate_note">Use one or the other. Android\'s KeyChain keeps a key you choose there. DAVKeep re-encrypts an imported file and keeps it with this Account.</string>
 
     <!-- Certificate import -->
 
     <string name="certificate_passphrase">File passphrase</string>
-    <string name="certificate_passphrase_note">Opens the file once. Not stored: the archive is re-encrypted here.</string>
-    <string name="certificate_import_pending">The file is imported when you save the account.</string>
+    <string name="certificate_passphrase_note">DAVKeep uses this passphrase once to open the file and does not store it.</string>
+    <string name="certificate_import_pending">DAVKeep imports the file when you save the Account.</string>
     <string name="certificate_imported">Imported certificate</string>
     <string name="certificate_subject">Subject: %1$s</string>
     <string name="certificate_issuer">Issuer: %1$s</string>
-    <string name="certificate_expires">Expires %1$s</string>
-    <string name="certificate_expired">Expired %1$s — only the server decides whether it is still accepted</string>
-    <string name="certificate_not_pkcs12">That file is not a PKCS#12 archive: the passphrase was not the problem.</string>
-    <string name="certificate_wrong_passphrase">The passphrase did not open the file.</string>
-    <string name="certificate_no_private_key">The file holds certificates but no private key, so it cannot authenticate.</string>
-    <string name="certificate_import_failed">The certificate could not be imported: %1$s</string>
-    <string name="certificate_unreadable">The file could not be read: %1$s</string>
+    <string name="certificate_expires">Valid until %1$s.</string>
+    <string name="certificate_expired">Expired on %1$s. The server decides whether it still accepts it.</string>
+    <string name="certificate_not_pkcs12">This is not a PKCS#12 (.p12) file. Choose a different file.</string>
+    <string name="certificate_wrong_passphrase">The passphrase does not open the file.</string>
+    <string name="certificate_no_private_key">This file has certificates but no private key, so the server cannot use it to identify you.</string>
     <string name="certificate_wrong_passphrase_title">Wrong passphrase</string>
-    <string name="certificate_wrong_passphrase_message">That passphrase did not open the file. Retype it to import the certificate.</string>
-    <string name="certificate_retype">Retype passphrase</string>
+    <string name="certificate_wrong_passphrase_message">That passphrase does not open the file. Type it again to import the certificate.</string>
+    <string name="certificate_retype">Type it again</string>
     <string name="section_credentials">Username and password</string>
     <string name="field_username">Username (optional)</string>
-    <string name="field_password">Password (secret, optional)</string>
-    <string name="credentials_note">Both optional. Empty password keeps the stored one.</string>
+    <string name="field_password">Password (optional)</string>
+    <string name="credentials_note">Leave these empty if the server does not ask for them. An empty password keeps the saved one.</string>
     <string name="clear_password">Clear password</string>
-    <string name="password_will_be_removed">The stored password will be removed when you save.</string>
+    <string name="password_will_be_removed">Saving removes the saved password.</string>
     <string name="save_account">Save account</string>
-    <string name="saving">Saving\u2026</string>
-    <string name="error_url_required">A base URL is required.</string>
-    <string name="error_url_scheme">The base URL must start with http:// or https://.</string>
-    <string name="save_failed">The account could not be saved: %1$s</string>
-    <string name="validation_saved">Account saved. The check below is a report, not a condition of saving.</string>
-    <!-- Shown as the setup screen closes on a clean save. Says both facts: the account is stored,
-         and the address answered just now — which "never synced" on the account list does not. -->
-    <string name="account_saved_reachable">Account saved. The server answered.</string>
-    <string name="validation_progress">Asking the server with PROPFIND Depth: 0\u2026</string>
+    <string name="saving">Saving…</string>
+    <string name="error_url_required">Enter the server\'s address.</string>
+    <string name="error_url_scheme">Enter an address that starts with https:// or http://.</string>
+    <string name="validation_saved">The Account is saved. The result below shows how the server answered.</string>
+    <string name="validation_progress">Checking the server…</string>
     <string name="details">Details</string>
     <string name="details_hide">Hide details</string>
     <string name="copy_details">Copy details</string>
-    <string name="copied">Copied to the clipboard</string>
+    <string name="copied">DAVKeep copied the text to the clipboard.</string>
     <string name="close">Close</string>
 
-    <!-- Error details -->
+    <!-- Error details. Each is a "Label: value" evidence line. -->
 
     <string name="details_status">HTTP status: %1$s</string>
-    <string name="details_body">First body line: %1$s</string>
-    <string name="details_certificate">Certificate offered: %1$s</string>
-    <string name="details_method">Request method: %1$s</string>
-    <string name="details_class">Class: %1$s</string>
+    <string name="details_body">Response body starts with: %1$s</string>
+    <!-- The stored log key is still certificateOffered. The value means the certificate was presented. -->
+    <string name="details_certificate">Client certificate sent: %1$s</string>
+    <string name="details_method">Request: %1$s</string>
+    <string name="details_class">Error class: %1$s</string>
     <string name="details_condition">DAV condition: %1$s</string>
     <string name="details_cause">Cause: %1$s</string>
+    <string name="details_location">Redirected to: %1$s</string>
+    <string name="details_request_status">Request: %1$s, HTTP status %2$s</string>
+    <!-- Values inside the evidence lines, so they stay lowercase. -->
     <string name="value_yes">yes</string>
     <string name="value_no">no</string>
     <string name="value_none">none</string>
-    <string name="value_no_response">no response (transport failure)</string>
+    <string name="value_no_response">no response</string>
 
-    <!-- Settings -->
+    <!-- Main screen and account card -->
 
-    <string name="settings_empty">No accounts yet. Add one to sync a server into this device.</string>
+    <string name="settings_empty">You have no Accounts yet. Tap Add account to sync contacts and calendars from your server.</string>
     <string name="add_account">Add account</string>
-    <string name="status_ok">OK</string>
-    <string name="status_partial">Partial</string>
-    <string name="status_failed">Failed</string>
+    <string name="settings_version">Version %1$s (build %2$d)</string>
+    <string name="edit_account">Edit account</string>
+    <string name="sync_settings">Sync settings</string>
+    <string name="more_actions">More actions</string>
+    <string name="permission_banner">DAVKeep cannot write contacts or events until you allow access.</string>
+    <string name="permission_allow">Allow access</string>
+    <string name="permission_open_settings">Open settings</string>
+    <string name="permission_denied_message">Android will not ask again. Allow Contacts and Calendar for DAVKeep in the app settings.</string>
+    <string name="select_collection_first">Turn on a Collection first.</string>
+    <string name="checking_server">Checking the server…</string>
+
+    <!-- The status chip -->
+    <string name="status_ok">Synced</string>
+    <string name="status_syncing">Syncing</string>
+    <string name="status_partial">Some collections failed</string>
+    <string name="status_failed">Sync failed</string>
+    <string name="status_waiting">Waiting for Wi-Fi</string>
     <string name="status_never_synced">Not synced yet</string>
     <string name="status_disconnected">Disconnected</string>
-    <string name="status_detail_disconnected">its server address and credentials were removed, and what it synced is still on this phone</string>
-    <string name="status_detail_ok">All Collections synced</string>
-    <string name="status_detail_partial">%1$d of %2$d Collections failed</string>
-    <string name="status_detail_failed">All %1$d Collections failed</string>
-    <plurals name="status_detail_refused">
-        <item quantity="one">1 edit was refused: its Collection is read-only. Turn its write switch on and the next sync sends it.</item>
-        <item quantity="other">%1$d edits were refused: their Collections are read-only. Turn their write switches on and the next sync sends them.</item>
+
+    <!-- The sentence under the chip -->
+    <string name="status_detail_ok">Every Collection that is turned on synced.</string>
+    <string name="status_detail_nothing_selected">No Collections are turned on. Turn one on below to start syncing.</string>
+    <string name="status_detail_never_synced">This Account has not synced yet. Tap Sync now to start.</string>
+    <string name="status_detail_disconnected">DAVKeep removed its server address and Credentials. Its contacts and events are still on this phone.</string>
+    <!-- Keyed on the total (%2$d), which is always 2 or more for a partial result. -->
+    <plurals name="status_detail_partial_n">
+        <item quantity="one">%1$d of %2$d Collections failed.</item>
+        <item quantity="other">%1$d of %2$d Collections failed.</item>
     </plurals>
-    <string name="status_detail_never_synced">No sync has run for this account</string>
-    <string name="last_sync">Last sync: %1$s</string>
-    <string name="last_sync_never">Last sync: never</string>
-    <string name="certificate_keychain">KeyChain certificate: %1$s</string>
-    <string name="certificate_imported_valid">Imported certificate: %1$s, expires %2$s</string>
-    <string name="certificate_imported_expired">Imported certificate: %1$s, expired %2$s</string>
-    <string name="certificate_imported_missing">Imported certificate: cannot be read; import the file again.</string>
-    <string name="sync_only_unmetered">Sync only on unmetered networks</string>
-    <string name="waiting_for_wifi">Waiting for Wi-Fi: this account only syncs on unmetered networks.</string>
+    <plurals name="status_detail_failed_n">
+        <item quantity="one">The Collection failed to sync.</item>
+        <item quantity="other">All %1$d Collections failed to sync.</item>
+    </plurals>
+    <plurals name="status_detail_refused">
+        <item quantity="one">DAVKeep did not send 1 edit because its Collection is read-only. If the server has the item, DAVKeep puts the server\'s version back. If the item is new, it stays on this phone until you turn on sending edits for the Collection. Then the next sync sends it.</item>
+        <item quantity="other">DAVKeep did not send %1$d edits because their Collections are read-only. Where the server has an item, DAVKeep puts the server\'s version back. New items stay on this phone until you turn on sending edits for their Collections. Then the next sync sends them.</item>
+    </plurals>
+    <string name="last_sync">Last synced %1$s</string>
+    <string name="last_sync_never">Never synced</string>
+    <string name="last_tried">Last tried %1$s</string>
+    <string name="certificate_keychain">Client certificate from KeyChain, alias %1$s</string>
+    <string name="certificate_imported_valid">Imported client certificate for %1$s, valid until %2$s</string>
+    <string name="certificate_imported_expired">Imported client certificate for %1$s, expired on %2$s</string>
+    <string name="certificate_imported_missing">DAVKeep cannot read the imported client certificate. Import the file again.</string>
+    <string name="waiting_for_wifi">Waiting for Wi-Fi. This Account syncs only on unmetered networks.</string>
     <string name="sync_anyway">Sync anyway</string>
-    <string name="sync_interval_line">Sync interval: %1$s</string>
+    <string name="sync_now">Sync now</string>
+    <string name="sync_requested">DAVKeep asked Android to start a sync.</string>
+    <plurals name="battery_evidence_n">
+        <item quantity="one">%1$d scheduled sync did not run on time. If Android limits DAVKeep in the background, turning off battery optimisation for DAVKeep can help.</item>
+        <item quantity="other">%1$d scheduled syncs did not run on time. If Android limits DAVKeep in the background, turning off battery optimisation for DAVKeep can help.</item>
+    </plurals>
+    <string name="battery_exempt">Turn off optimisation</string>
+    <string name="battery_dismiss">Do not ask again</string>
+    <string name="battery_unavailable">This phone has no shortcut to that setting. Look for battery optimisation for DAVKeep in the system settings.</string>
+
+    <!-- Sync settings dialog -->
+    <string name="sync_only_unmetered">Sync only on Wi-Fi and other unmetered networks</string>
     <string name="sync_interval_title">Sync interval</string>
-    <string name="sync_interval_note">Android runs automatic syncs no more often than every 15 minutes, so that is the shortest interval on offer.</string>
+    <string name="sync_interval_note">Android does not run automatic syncs more often than every 15 minutes.</string>
     <string name="interval_15_minutes">Every 15 minutes</string>
     <string name="interval_30_minutes">Every 30 minutes</string>
     <string name="interval_hourly">Every hour</string>
@@ -119,117 +160,307 @@
     <string name="interval_6_hours">Every 6 hours</string>
     <string name="interval_daily">Once a day</string>
     <string name="interval_minutes">Every %1$d minutes</string>
-    <string name="battery_evidence">The last %1$d scheduled syncs ran much later than the interval you set. If Android is restricting this app\'s background work, exempting it from battery optimisation can put the schedule back.</string>
-    <string name="battery_exempt">Ask for exemption</string>
-    <string name="battery_dismiss">Don\'t ask again</string>
-    <string name="battery_unavailable">This device has no screen for that setting. Battery optimisation is in the system settings.</string>
-    <string name="sync_now">Sync now</string>
-    <string name="sync_requested">Sync requested.</string>
-    <string name="diagnose">Diagnose</string>
-    <string name="diagnose_title">Diagnose: %1$s</string>
-    <string name="diagnose_progress">Sending request %1$d of %2$d\u2026</string>
-    <string name="diagnose_intro">Four requests, sent only because you asked: with credentials, without headers, without certificate, fully unauthenticated. Automatic runs like this would look like an attack and can get a service token rate-limited.</string>
-    <string name="diagnose_variant_with_credentials">With credentials</string>
-    <string name="diagnose_variant_without_headers">Without headers</string>
-    <string name="diagnose_variant_without_certificate">Without certificate</string>
-    <string name="diagnose_variant_unauthenticated">Fully unauthenticated</string>
-    <string name="diagnose_unreadable">Credentials cannot be read for this account, so their contribution cannot be varied. Re-enter them in the account.</string>
+    <string name="change_failed">DAVKeep could not save the change. Try again.</string>
+
+    <!-- Test connection -->
+    <string name="diagnose">Test connection</string>
+    <string name="diagnose_title">Test connection to \"%1$s\"</string>
+    <string name="diagnose_progress">Sending request %1$d of %2$d…</string>
+    <string name="diagnose_intro">DAVKeep sends up to four requests. The first uses all the Credentials. The next two leave out the Headers or the client certificate, and the last sends none. Comparing the answers shows which part is turned away. DAVKeep never does this on its own, because many requests in a row can get a service token rate-limited.</string>
+    <string name="diagnose_variant_with_credentials">With all credentials</string>
+    <string name="diagnose_variant_without_headers">Without the headers</string>
+    <string name="diagnose_variant_without_certificate">Without the client certificate</string>
+    <string name="diagnose_variant_unauthenticated">Without any credentials</string>
+    <string name="diagnose_row_head">HTTP status: %1$s. Client certificate sent: %2$s. Request: %3$s.</string>
+    <string name="diagnose_location">Location: %1$s</string>
+    <string name="diagnose_skipped_no_certificate">This Account has no client certificate, so DAVKeep skipped that request.</string>
+    <string name="diagnose_skipped_no_headers">This Account has no Headers, so DAVKeep skipped that request.</string>
+    <string name="diagnose_skipped_same">This request would be the same as one DAVKeep already sent, so DAVKeep skipped it.</string>
+    <string name="diagnose_done">Done. Compare the answers below.</string>
+    <string name="diagnose_unreadable">DAVKeep cannot read this Account\'s Credentials, so it cannot run the test. Enter them again with Edit account.</string>
+    <string name="clip_label">DAVKeep server check</string>
+
+    <!-- Collections -->
     <string name="collections">Collections</string>
-    <string name="no_collections">No Collections stored. Check collections to find them on the server, or add a Collection URL directly.</string>
+    <string name="no_collections">This Account has no Collections yet. Tap Check collections to find them on the server, or add one by its URL.</string>
     <string name="refresh_collections">Check collections</string>
-    <string name="add_collection">Add collection URL</string>
-    <string name="collections_checked">Checked the server: %1$d Collections stored, %2$d added.</string>
+    <string name="add_collection">Add a collection by URL</string>
+    <string name="add_collection_positive">Add</string>
+    <plurals name="collections_checked_n">
+        <item quantity="one">Found %2$d new Collection. This Account now has %1$d in total.</item>
+        <item quantity="other">Found %2$d new Collections. This Account now has %1$d in total.</item>
+    </plurals>
     <string name="collection_url_hint">Collection URL</string>
-    <string name="collection_added">Added %1$s</string>
-    <string name="not_a_collection">That URL is not an address book or a calendar: %1$s</string>
-    <string name="collection_unavailable">unavailable, not deleted</string>
-    <string name="collection_not_synced">not synced yet</string>
-    <string name="collection_synced">synced</string>
-    <string name="collection_select">Sync this Collection</string>
-    <!-- The write switch. Off is the default and the safe direction: the server is the source of
+    <string name="collection_url_invalid">Enter a Collection URL that starts with https:// or http://.</string>
+    <!-- %1$s is the Account's server address, cut to scheme, host and port. -->
+    <string name="collection_url_other_server">DAVKeep sends this Account\'s requests only to %1$s. Enter a Collection URL on that server.</string>
+    <string name="collection_added">Added \"%1$s\". Turn it on to sync it.</string>
+    <string name="collection_check_failed">DAVKeep could not check this URL. %1$s</string>
+    <string name="not_a_collection_plain">This URL is neither an address book nor a calendar.</string>
+    <string name="collection_unavailable">No longer on the server. Its items stay on this phone.</string>
+    <string name="collection_not_synced">Not synced yet</string>
+    <string name="collection_synced">Synced</string>
+    <!-- Short states for a Collection's row, where the full sentence would not fit. -->
+    <string name="collection_failed">Failed</string>
+    <string name="collection_refused">Refused by the server</string>
+    <string name="collection_gone">Not on the server</string>
+    <string name="collection_off">Not synced</string>
+    <string name="collection_read_only">Read-only</string>
+    <string name="collection_select">Sync this collection</string>
+    <string name="collection_select_named">Sync %1$s</string>
+    <string name="collection_open_named">Open settings for %1$s</string>
+    <!-- The write switch. Off is the default and the safe direction. The server is the source of
          truth until the user says this Collection may be edited from this phone. -->
     <string name="collection_writable">Send edits made on this phone to the server</string>
-    <string name="collection_writable_note">Off, this Collection is read-only: an edit made in Contacts or Calendar is given up at the next sync and the server\'s version is put back. On, edits are sent, and a change the server made first wins over one made here.</string>
-    <string name="collection_selected_switch">Sync this Collection</string>
-    <string name="collection_selected_note">Off, nothing is fetched for it and its rows stay as they are. What syncs decides whether this account is scheduled at all.</string>
-    <string name="collection_settings_open">Settings for this Collection</string>
-    <string name="collection_read_only">read-only</string>
-    <!-- Between the parts of a Collection row's one summary line: type, outcome, and read-only. -->
+    <string name="collection_writable_note">When this is off, the Collection is read-only. DAVKeep undoes an edit you make in Contacts or Calendar at the next sync and puts the server\'s version back. When it is on, DAVKeep sends your edits. If the server changed the same item first, the server\'s version wins.</string>
+    <string name="collection_selected_note">When this is off, DAVKeep fetches nothing for this Collection and leaves its items on this phone as they are. An Account with no Collection turned on does not sync on a schedule.</string>
+    <string name="collection_address">Address</string>
+    <string name="copy">Copy</string>
+    <!-- Between the parts of a Collection row's one summary line: type, outcome and read-only. -->
     <string name="collection_summary_separator">" · "</string>
+    <!-- The type as a word inside a sentence. -->
     <string name="type_addressbook">address book</string>
     <string name="type_calendar">calendar</string>
-    <string name="remove_account">Remove account</string>
-    <string name="configure_account">Configure</string>
-    <string name="title_configure_account">Configure account</string>
-    <string name="remove_account_title">Remove %1$s?</string>
-    <string name="remove_account_message">Its server address, its stored credentials and its Collection selection are cleared, and it stops syncing. The contacts and events it has already synced stay on this phone.</string>
-    <string name="remove_also_delete">Also delete the synced contacts and events</string>
-    <string name="account_disconnected">Account removed. What it synced is still on this phone.</string>
-    <string name="remove">Remove</string>
+    <!-- The type as a label or a title. -->
+    <string name="type_addressbook_label">Address book</string>
+    <string name="type_calendar_label">Calendar</string>
+
+    <!-- Disconnect and delete -->
+    <string name="disconnect_account">Disconnect</string>
+    <string name="delete_account">Delete</string>
+    <string name="set_up_again">Set up again</string>
+    <string name="title_set_up_account">Set up account</string>
+    <string name="disconnect_title">Disconnect \"%1$s\"?</string>
+    <string name="disconnect_message">DAVKeep removes the server address, the Credentials and the Collection selection, and stops syncing. The contacts and events already synced stay on this phone. To set it up again, you need to enter its Credentials again.</string>
+    <string name="remove_also_delete">Also delete its contacts and events from this phone</string>
+    <string name="delete_title">Delete \"%1$s\"?</string>
+    <string name="delete_message">This deletes the Account and its contacts and events from this phone. The server keeps its copy.</string>
+    <string name="account_disconnected_named">\"%1$s\" is disconnected. Its contacts and events stay on this phone.</string>
+    <string name="account_removed">DAVKeep deleted \"%1$s\" and its contacts and events from this phone.</string>
+    <string name="remove_failed">DAVKeep could not remove \"%1$s\". Try again.</string>
     <string name="cancel">Cancel</string>
     <string name="ok">OK</string>
     <string name="share">Share</string>
-    <string name="log">Log</string>
-    <string name="clear">Clear</string>
-    <string name="log_title">Recent attempts</string>
-    <!-- The terminal's title bar names the file the output on screen came from. -->
-    <string name="log_file_name" translatable="false">sync-log.txt</string>
-    <string name="log_empty">Nothing recorded yet.</string>
-    <string name="log_note">Header values and passwords never enter this log; header names do, because a misspelled name is a real failure mode and is not a secret. Text the server sent — the first line of a response body, and the DAV conditions it returned — is kept, because that is the server\'s answer rather than anything this app sent.</string>
 
-    <string name="settings_version">Version %1$s (%2$d)</string>
-    <string name="log_collection_ok">ok</string>
+    <!-- Setup and Edit screen (redesign) -->
+
+    <string name="url_placeholder" translatable="false">https://dav.example.com</string>
+    <string name="url_locked_note">To use a different address, disconnect this Account and set it up again.</string>
+    <string name="url_moved_note">DAVKeep moved the username and password from the address into the Username and Password fields.</string>
+    <string name="url_moved">The server moved this address to %1$s.</string>
+    <string name="use_this_address">Use this address</string>
+    <string name="url_redirected_elsewhere">The server redirected the request to %1$s, which is outside this Account\'s address. Check the address.</string>
+    <string name="header_value_saved_hint">Saved. Type to replace.</string>
+    <string name="header_value_required">Enter a value for %1$s, or remove this Header.</string>
+    <string name="header_value_illegal">The value of %1$s has a character that HTTP headers cannot carry, at position %2$d. This is often an invisible space or a curly quote copied with the value. Type the value again.</string>
+    <!-- %1$d is a position in the name. The name is not quoted, because a field that fails here may hold a pasted value. -->
+    <string name="header_name_illegal">This Header name has a character that HTTP headers cannot carry, at position %1$d. A name holds only letters, digits and marks such as the hyphen and the underscore, with no spaces.</string>
+    <string name="certificate_import_failed_plain">DAVKeep could not import the certificate. Try the file again.</string>
+    <string name="certificate_unreadable_plain">DAVKeep could not read the file.</string>
+    <string name="certificate_too_large">This file is larger than %1$d MB, so it is not a certificate file.</string>
+    <string name="save_failed_plain">DAVKeep could not save the Account. Try again.</string>
+    <string name="certificate_save_failed">The Account is saved, but DAVKeep could not save its certificate. Tap Save to try again.</string>
+    <plurals name="setup_found_n">
+        <item quantity="one">The Account is saved. The server lists %1$d Collection. Choose the ones to sync.</item>
+        <item quantity="other">The Account is saved. The server lists %1$d Collections. Choose the ones to sync.</item>
+    </plurals>
+    <string name="setup_found_none">The Account is saved, but DAVKeep found no Collections.</string>
+    <string name="setup_not_listed">The Account is saved, but DAVKeep could not list its Collections. Tap Check collections to try again.</string>
+
+    <!-- The refusal to save over an Account that is already on this phone -->
+    <string name="account_exists_title">This account is already set up</string>
+    <string name="account_exists_message">An Account named \"%1$s\" is already on this phone. Saving would replace its address, its password and its saved Collections with what is on this screen. Change the label to add a second Account for this server, or disconnect the one that is there first.</string>
+    <string name="account_exists_change_label">Change the label</string>
+
+    <!-- Logs screen -->
+
+    <string name="log_screen_title">Logs</string>
+    <string name="log_loading">Reading the log…</string>
+    <string name="log_empty">The log is empty. Entries appear after the next sync or the next Check collections.</string>
+    <string name="log_filter_empty">No runs match these filters.</string>
+    <string name="log_read_failed">DAVKeep could not read the log file. Clear the log to start a new one.</string>
+    <string name="log_search_hint">Search the log</string>
+    <string name="log_note">This log does not store Header values, passwords or tokens. It removes the query part of every address it records. It stores Header names, because a misspelled name is one way a sync fails. It also keeps the first line of the server\'s response and any DAV condition it returned.</string>
+    <string name="log_menu_search">Search</string>
+    <string name="log_menu_oldest_first">Oldest first</string>
+    <string name="log_menu_about">About this log</string>
+    <string name="log_menu_clear">Clear log</string>
+    <string name="log_clear_title">Clear the log?</string>
+    <string name="log_clear_message">This deletes every entry for every Account. You cannot undo it.</string>
+    <string name="log_chip_problems">Problems</string>
+    <string name="log_chip_sync">Sync</string>
+    <string name="log_chip_discovery">Discovery</string>
+
+    <!-- A row: what ran, how it went, and the day heading above it -->
+    <string name="log_kind_sync">Sync</string>
+    <string name="log_kind_discovery">Discovery</string>
+    <string name="log_kind_unparsed">Unreadable line</string>
+    <string name="log_authority_contacts">Contacts sync</string>
+    <string name="log_authority_calendar">Calendar sync</string>
+    <string name="log_outcome_ok">Synced</string>
+    <string name="log_outcome_warn">Needs attention</string>
+    <string name="log_outcome_error">Failed</string>
+    <string name="log_outcome_stopped">Stopped</string>
+    <!-- A run with nothing turned on, which synced nothing. -->
+    <string name="log_outcome_nothing">Nothing to sync</string>
+    <!-- A discovery walk on its own, which lists Collections and syncs none. -->
+    <string name="log_outcome_checked">Finished</string>
+    <!-- What TalkBack says about a row's details. -->
+    <string name="log_row_expanded">Expanded</string>
+    <string name="log_row_collapsed">Collapsed</string>
+    <string name="log_day_today">Today</string>
+    <string name="log_day_yesterday">Yesterday</string>
+    <plurals name="log_repeated">
+        <item quantity="one">Repeated %1$d time since %2$s.</item>
+        <item quantity="other">Repeated %1$d times since %2$s.</item>
+    </plurals>
+    <string name="log_account_line">Account \"%1$s\"</string>
+
+    <!-- A run's own sentence -->
+    <!-- No retry promise: the cancel that ends a run most often removed its schedule, when the
+         last Collection of its kind was turned off or retired, or the Account was removed. -->
+    <string name="log_run_cancelled">This sync stopped before it finished.</string>
+    <string name="log_run_account_gone">Sync stopped because this Account is no longer set up on this phone.</string>
+    <string name="log_run_storage">This phone could not save the synced items. The next sync will try again.</string>
+    <string name="log_nothing_selected_contacts">No address books are turned on, so there was nothing to sync.</string>
+    <string name="log_nothing_selected_calendar">No calendars are turned on, so there was nothing to sync.</string>
+    <string name="log_run_unchanged">Nothing changed on the server since the last sync.</string>
+    <plurals name="log_run_skipped">
+        <item quantity="one">DAVKeep did not sync the other Collection.</item>
+        <item quantity="other">DAVKeep did not sync the other %1$d Collections.</item>
+    </plurals>
+    <!-- A run that stopped before it reached any Collection. -->
+    <plurals name="log_run_skipped_all">
+        <item quantity="one">DAVKeep did not sync the Collection.</item>
+        <item quantity="other">DAVKeep did not sync any of the %1$d Collections.</item>
+    </plurals>
+    <plurals name="log_run_some_failed">
+        <item quantity="one">%1$d of %2$d Collection failed.</item>
+        <item quantity="other">%1$d of %2$d Collections failed.</item>
+    </plurals>
+    <plurals name="log_run_all_failed">
+        <item quantity="one">The Collection \"%2$s\" failed.</item>
+        <item quantity="other">All %1$d Collections failed.</item>
+    </plurals>
+
+    <!-- A Collection's sentence -->
+    <string name="log_collection_ok">Synced.</string>
+    <string name="log_collection_failed_addressbook">The address book \"%1$s\" failed.</string>
+    <string name="log_collection_failed_calendar">The calendar \"%1$s\" failed.</string>
+    <string name="log_collection_synced_addressbook">The address book \"%1$s\" synced.</string>
+    <string name="log_collection_synced_calendar">The calendar \"%1$s\" synced.</string>
+    <string name="log_unchanged">The Collection has not changed on the server since the last sync.</string>
+    <string name="log_collection_truncated">The server cut the listing short. Nothing was deleted, and the next sync will ask again.</string>
+    <string name="log_collection_relisted">The server no longer knew the sync token, so this sync listed the whole Collection again.</string>
+    <plurals name="log_collection_missing">
+        <item quantity="one">The server listed 1 item but did not send it. The next sync will ask again.</item>
+        <item quantity="other">The server listed %1$d items but did not send them. The next sync will ask again.</item>
+    </plurals>
     <plurals name="log_collection_pending">
-        <item quantity="one">1 edit could not be sent: it is still on this phone, and the next sync tries it again</item>
-        <item quantity="other">%1$d edits could not be sent: they are still on this phone, and the next sync tries them again</item>
+        <item quantity="one">DAVKeep did not send 1 edit. It is still on this phone, and the next sync will try again.</item>
+        <item quantity="other">DAVKeep did not send %1$d edits. They are still on this phone, and the next sync will try again.</item>
     </plurals>
     <plurals name="log_collection_conflict">
-        <item quantity="one">1 edit was replaced by the server\'s version: the server\'s copy had changed, so the edit here was given up</item>
-        <item quantity="other">%1$d edits were replaced by the server\'s version: the server\'s copies had changed, so the edits here were given up</item>
+        <item quantity="one">The server\'s copy of 1 item had changed, so the server\'s version replaced the edit made on this phone.</item>
+        <item quantity="other">The server\'s copy of %1$d items had changed, so the server\'s version replaced the edits made on this phone.</item>
     </plurals>
     <plurals name="log_collection_refused">
-        <item quantity="one">1 edit was refused: this Collection is read-only. Turn on “Send edits made on this phone to the server” for it, and the next sync sends the edit.</item>
-        <item quantity="other">%1$d edits were refused: this Collection is read-only. Turn on “Send edits made on this phone to the server” for it, and the next sync sends them.</item>
+        <item quantity="one">DAVKeep did not send 1 edit because this Collection is read-only. If the server has the item, DAVKeep puts the server\'s version back. If the item is new, it stays on this phone until you turn on \"Send edits made on this phone to the server\" for this Collection. Then the next sync sends it.</item>
+        <item quantity="other">DAVKeep did not send %1$d edits because this Collection is read-only. Where the server has an item, DAVKeep puts the server\'s version back. New items stay on this phone until you turn on \"Send edits made on this phone to the server\" for this Collection. Then the next sync sends them.</item>
     </plurals>
-    <plurals name="log_run_uploaded">
-        <item quantity="one">ok (sent 1 edit to the server)</item>
-        <item quantity="other">ok (sent %1$d edits to the server)</item>
+
+    <!-- Edits that stayed on this phone for a reason the next sync does not clear -->
+    <plurals name="log_held_oversize">
+        <item quantity="one">DAVKeep did not send your change to 1 event. The event is too large for DAVKeep to keep the copy it needs to send a change.</item>
+        <item quantity="other">DAVKeep did not send your changes to %1$d events. The events are too large for DAVKeep to keep the copy it needs to send a change.</item>
     </plurals>
-    <plurals name="log_collection_missing">
-        <item quantity="one">the server listed 1 item and then did not send it: nothing was recorded, so the next run asks again</item>
-        <item quantity="other">the server listed %1$d items and then did not send them: nothing was recorded, so the next run asks again</item>
+    <plurals name="log_held_unreadable">
+        <item quantity="one">DAVKeep did not send your change to 1 item. DAVKeep cannot read its copy of the server\'s version.</item>
+        <item quantity="other">DAVKeep did not send your changes to %1$d items. DAVKeep cannot read its copies of the server\'s versions.</item>
     </plurals>
-    <string name="log_collection_truncated">the server cut the listing short: nothing was deleted, and nothing was recorded for the next run</string>
-    <string name="log_collection_relisted">the server no longer knew the sync token, so this run listed the Collection in full</string>
-    <string name="log_run_aborted">the run stopped early: a credential failure ended it before the remaining Collections</string>
-    <string name="log_no_collections">ok (nothing to do: no Collections are selected)</string>
-    <string name="log_kind_sync">sync</string>
-    <string name="log_kind_discovery">discovery</string>
-    <string name="log_kind_unparsed">a line this build cannot read</string>
-    <string name="log_authority_contacts">contacts</string>
-    <string name="log_authority_calendar">calendar</string>
-    <string name="log_counts">written: %1$d \u00b7 deleted: %2$d</string>
-    <string name="log_unchanged">unchanged: the cheap check found nothing to do</string>
-    <string name="log_level_all">All levels</string>
-    <string name="log_account_all">All accounts</string>
-    <string name="log_filter_empty">No entries match this filter.</string>
-    <string name="log_showing">Showing %1$s</string>
-    <string name="log_filter_level">level %1$s</string>
-    <string name="log_filter_kind">kind %1$s</string>
-    <string name="log_filter_account">account %1$s</string>
-    <string name="log_filter_search">search %1$s</string>
-    <string name="log_screen_title">Logs</string>
-    <string name="log_loading">Reading the log\u2026</string>
-    <string name="log_read_failed">The log could not be read: %1$s</string>
-    <string name="log_search_hint">Search log entries</string>
-    <string name="log_kind_all">All kinds</string>
-    <string name="log_sort_newest">Newest first</string>
-    <string name="log_sort_oldest">Oldest first</string>
-    <string name="account_removed">Removed %1$s</string>
-    <string name="collection_meta">%1$s \u00b7 %2$s</string>
-    <string name="status_line">%1$s: %2$s</string>
-    <string name="clip_label">DAV server check</string>
-    <string name="diagnose_row_head">HTTP %1$s  \u00b7  certificate offered: %2$s  \u00b7  %3$s</string>
+    <plurals name="log_held_shared_file">
+        <item quantity="one">DAVKeep did not send your change to 1 event. The server keeps this event in one file with other events, and DAVKeep can send only one event per file.</item>
+        <item quantity="other">DAVKeep did not send your changes to %1$d events. The server keeps these events in files with other events, and DAVKeep can send only one event per file.</item>
+    </plurals>
+    <plurals name="log_held_no_item">
+        <item quantity="one">DAVKeep did not send your change to 1 event. DAVKeep\'s copy of the server\'s version has no event in it.</item>
+        <item quantity="other">DAVKeep did not send your changes to %1$d events. DAVKeep\'s copies of the server\'s versions have no event in them.</item>
+    </plurals>
+    <plurals name="log_held_no_start">
+        <item quantity="one">DAVKeep did not send your change to 1 event. The server\'s version has no start time DAVKeep can read.</item>
+        <item quantity="other">DAVKeep did not send your changes to %1$d events. The server\'s versions have no start time DAVKeep can read.</item>
+    </plurals>
+    <plurals name="log_held_new_without_start">
+        <item quantity="one">DAVKeep did not send 1 new event because it has no start time.</item>
+        <item quantity="other">DAVKeep did not send %1$d new events because they have no start time.</item>
+    </plurals>
+    <plurals name="log_held_meeting_gone">
+        <item quantity="one">DAVKeep did not send your change to 1 meeting. The server no longer has this meeting, and for a meeting DAVKeep sends only changes to its reminders. If you no longer need the meeting, delete it on this phone.</item>
+        <item quantity="other">DAVKeep did not send your changes to %1$d meetings. The server no longer has these meetings, and for a meeting DAVKeep sends only changes to its reminders. If you no longer need the meetings, delete them on this phone.</item>
+    </plurals>
+    <plurals name="log_undone_meeting">
+        <item quantity="one">DAVKeep undid 1 change to a meeting and put the server\'s version back on this phone. For a meeting, DAVKeep sends only changes to its reminders.</item>
+        <item quantity="other">DAVKeep undid %1$d changes to meetings and put the server\'s versions back on this phone. For a meeting, DAVKeep sends only changes to its reminders.</item>
+    </plurals>
+    <plurals name="log_held_back">
+        <item quantity="one">1 item has a change DAVKeep has not sent yet, so DAVKeep did not apply the server\'s copy.</item>
+        <item quantity="other">%1$d items have changes DAVKeep has not sent yet, so DAVKeep did not apply the server\'s copies.</item>
+    </plurals>
+    <plurals name="log_unreadable">
+        <item quantity="one">DAVKeep could not read 1 item from the server. The next sync will try again.</item>
+        <item quantity="other">DAVKeep could not read %1$d items from the server. The next sync will try again.</item>
+    </plurals>
+
+    <!-- Counts. Only the ones that are not zero are shown. -->
+    <plurals name="log_wrote">
+        <item quantity="one">Wrote 1 item on this phone.</item>
+        <item quantity="other">Wrote %1$d items on this phone.</item>
+    </plurals>
+    <plurals name="log_deleted">
+        <item quantity="one">Deleted 1 item on this phone.</item>
+        <item quantity="other">Deleted %1$d items on this phone.</item>
+    </plurals>
+    <!-- Keyed on the written count. The deleted count fills %2$d. -->
+    <plurals name="log_wrote_and_deleted">
+        <item quantity="one">Wrote 1 item and deleted %2$d on this phone.</item>
+        <item quantity="other">Wrote %1$d items and deleted %2$d on this phone.</item>
+    </plurals>
+    <plurals name="log_sent">
+        <item quantity="one">Sent 1 edit to the server.</item>
+        <item quantity="other">Sent %1$d edits to the server.</item>
+    </plurals>
+    <plurals name="log_waiting">
+        <item quantity="one">1 edit is still waiting to be sent.</item>
+        <item quantity="other">%1$d edits are still waiting to be sent.</item>
+    </plurals>
+
+    <!-- Share. The run blocks use "Label: value" lines. -->
+    <string name="log_share_subject">DAVKeep log</string>
+    <string name="log_share_header">DAVKeep %1$s (build %2$d) log, shared %3$s.</string>
+    <plurals name="log_share_all">
+        <item quantity="one">Showing the 1 run, newest first.</item>
+        <item quantity="other">Showing all %1$d runs, newest first.</item>
+    </plurals>
+    <plurals name="log_share_all_oldest">
+        <item quantity="one">Showing the 1 run, oldest first.</item>
+        <item quantity="other">Showing all %1$d runs, oldest first.</item>
+    </plurals>
+    <!-- Keyed on the total (%2$d). -->
+    <plurals name="log_share_filtered">
+        <item quantity="one">Showing %1$d of %2$d run, filtered to %3$s.</item>
+        <item quantity="other">Showing %1$d of %2$d runs, filtered to %3$s.</item>
+    </plurals>
+    <string name="log_share_collection_addressbook">Address book \"%1$s\": %2$s</string>
+    <string name="log_share_collection_calendar">Calendar \"%1$s\": %2$s</string>
+    <!-- A line written before builds recorded which kind of Collection it was. -->
+    <string name="log_share_collection_other">Collection \"%1$s\": %2$s</string>
+    <string name="log_share_discovery">Discovery: %1$s</string>
+    <!-- The parts of "filtered to ...", joined with commas and "and". -->
+    <string name="log_filter_problems">problems</string>
+    <string name="log_filter_sync">sync</string>
+    <string name="log_filter_discovery">discovery</string>
+    <string name="log_filter_account">the Account \"%1$s\"</string>
+    <string name="log_filter_search">the search \"%1$s\"</string>
 
     <!-- Export and import -->
 
@@ -237,46 +468,73 @@
     <string name="import_accounts">Import accounts</string>
     <string name="export_start">Export</string>
     <string name="import_start">Import</string>
-    <string name="export_note">Every account, with its headers, passwords and imported certificate archives, encrypted with this passphrase. A KeyChain alias travels but resolves to nothing after a restore; an imported archive works. Keep the passphrase, it cannot be recovered.</string>
-    <string name="import_note">Type the passphrase this file was exported with.</string>
+    <string name="export_note">The export file holds every Account with its Headers, passwords and imported client certificates, encrypted with this passphrase. Keep the passphrase somewhere safe, because nobody can open the file without it. A client certificate chosen from the Android KeyChain stays on this phone, so choose it again on the new phone.</string>
+    <string name="import_note">Enter the passphrase you chose when you exported this file.</string>
     <string name="export_passphrase">Passphrase</string>
-    <string name="export_passphrase_repeat">Passphrase again</string>
-    <string name="passphrase_short">Use at least 8 characters.</string>
-    <string name="passphrase_required">A passphrase is required.</string>
-    <string name="passphrase_mismatch">The two passphrases differ.</string>
-    <string name="export_working">Encrypting\u2026</string>
-    <string name="export_done">Exported %1$d accounts.</string>
-    <string name="export_skipped">Skipped %1$d accounts whose credentials cannot be read: %2$s</string>
-    <string name="export_failed">The export failed: %1$s</string>
-    <string name="import_working">Decrypting\u2026</string>
-    <string name="import_done">Imported %1$d accounts.</string>
-    <string name="import_skipped">Left untouched, %1$d accounts already on this device: %2$s</string>
-    <string name="import_failed_accounts">%1$d accounts could not be imported: %2$s</string>
-    <string name="import_certificate_missing">Imported without a certificate, which this file does not carry: %1$s</string>
-    <string name="import_version">This file declares format version %1$d, which this build does not know. Nothing was imported.</string>
-    <string name="import_wrong_passphrase">The passphrase does not open this file, or the file changed after it was written.</string>
-    <string name="import_failed">The file could not be read: %1$s</string>
-    <string name="export_filename">dav-accounts.json</string>
+    <string name="export_passphrase_repeat">Repeat the passphrase</string>
+    <string name="passphrase_required">Enter a passphrase.</string>
+    <string name="passphrase_mismatch">The passphrases do not match.</string>
+    <plurals name="passphrase_short_n">
+        <item quantity="one">Use at least %1$d character.</item>
+        <item quantity="other">Use at least %1$d characters.</item>
+    </plurals>
+    <string name="export_working">Encrypting the Accounts…</string>
+    <string name="import_working">Reading the file…</string>
+    <string name="export_filename">davkeep-accounts.json</string>
+    <string name="import_export_result_title">Accounts</string>
+    <plurals name="export_done_n">
+        <item quantity="one">Exported 1 Account.</item>
+        <item quantity="other">Exported %1$d Accounts.</item>
+    </plurals>
+    <plurals name="import_done_n">
+        <item quantity="one">Imported 1 Account.</item>
+        <item quantity="other">Imported %1$d Accounts.</item>
+    </plurals>
+    <!-- %1$s is one or more Account labels, each in quotes, joined with commas and "and". -->
+    <string name="export_skipped_names">DAVKeep did not export %1$s, because it cannot read the saved Credentials. Enter them again with Edit account, then export again.</string>
+    <string name="export_no_certificate">The export file has no client certificate for %1$s. Import the .p12 file again on the new phone.</string>
+    <string name="export_failed_plain">DAVKeep could not write the export file. Pick another folder and try again.</string>
+    <string name="export_interrupted">The export did not finish. Try again.</string>
+    <!-- Keyed on how many labels %1$s names. -->
+    <plurals name="import_skipped_names">
+        <item quantity="one">DAVKeep left %1$s unchanged, because this phone already has an Account with that label.</item>
+        <item quantity="other">DAVKeep left %1$s unchanged, because this phone already has Accounts with those labels.</item>
+    </plurals>
+    <plurals name="import_filled_in">
+        <item quantity="one">DAVKeep set up %1$s again from the file, because this phone had only a disconnected copy.</item>
+        <item quantity="other">DAVKeep set up %1$s again from the file, because this phone had only disconnected copies.</item>
+    </plurals>
+    <!-- %1$s is one Account label in quotes, %2$s a Header name. The value is never shown. -->
+    <string name="import_header_illegal">The value of the Header \"%2$s\" in %1$s has a character that HTTP headers cannot carry, at position %3$d. Type the value again with Edit account.</string>
+    <!-- %1$s is one Account label in quotes, %2$d a position in the name. The name is not shown, because a field that fails here may hold a pasted value. -->
+    <string name="import_header_name_illegal">A Header name in %1$s has a character that HTTP headers cannot carry, at position %2$d. Type the name again with Edit account.</string>
+    <string name="import_failed_names">DAVKeep could not import %1$s. Import the file again to retry.</string>
+    <string name="import_no_certificate_names">DAVKeep imported %1$s without a client certificate, because the file does not contain one. Add the certificate with Edit account.</string>
+    <string name="import_replace_title">Replace the saved Credentials?</string>
+    <string name="import_replace_message">DAVKeep cannot read the saved Credentials of %1$s. Replace them with the ones in this file?</string>
+    <string name="import_replace">Replace</string>
+    <string name="import_version">This file uses export format %1$d, which this version of DAVKeep cannot read. DAVKeep imported nothing. Update DAVKeep and try again.</string>
+    <string name="import_not_export">This file is not a DAVKeep account export. DAVKeep imported nothing.</string>
+    <string name="import_too_large">This file is larger than %1$d MB, so it is not an account export. DAVKeep imported nothing.</string>
+    <string name="import_wrong_passphrase">The passphrase does not open this file. Check it and try again. If the passphrase is right, the file changed or was damaged after the export.</string>
+    <string name="import_failed_plain">DAVKeep could not open this file. Pick the .json file you exported and try again.</string>
 
     <!-- Notifications -->
 
-    <string name="notification_channel">Sync failures</string>
-    <string name="notification_channel_description">Failures that need you: rejected credentials, a certificate that is gone, credentials that cannot be read.</string>
-    <string name="notification_title">Sync failed for %1$s</string>
-    <string name="notifications_title">Sync failure notifications</string>
-    <string name="notifications_message">A sync that fails for a reason you can fix — a rejected token, a certificate that is gone — can tell you once, instead of waiting to be noticed. Allow notifications?</string>
+    <string name="notification_channel">Sync problems you can fix</string>
+    <string name="notification_channel_description">Tells you when a sync fails for a reason only you can fix, such as rejected Credentials or a missing client certificate.</string>
+    <string name="notification_title_named">\"%1$s\" could not sync</string>
+    <!-- Joined to the error summary with one space by the code. -->
+    <string name="notification_text_suffix">Open DAVKeep to fix it.</string>
+    <string name="notifications_title">Get told about sync problems</string>
+    <string name="notifications_message">DAVKeep can tell you once when a sync fails for a reason you can fix, such as a rejected token or a missing client certificate.</string>
     <string name="notifications_allow">Allow</string>
     <string name="notifications_later">Not now</string>
 
     <!-- Provider permissions -->
-    <string name="provider_permissions_title">Contacts and calendar access</string>
-    <string name="provider_permissions_message">Syncing needs permission to read and write contacts and calendars. Declaring it in the manifest is not enough on modern Android: without the grant, every sync fails before it reaches the server, and Android will not retry it.</string>
-    <string name="provider_permissions_allow">Grant access</string>
+    <string name="provider_permissions_title">Allow access to contacts and calendars</string>
+    <string name="provider_permissions_message">DAVKeep writes what it syncs into your contacts and calendars, so it needs access to both. Without it, every sync fails before it reaches the server.</string>
+    <string name="provider_permissions_allow">Allow</string>
     <string name="provider_permissions_later">Not now</string>
-
-    <!-- The refusal to save over an account that is already on the device -->
-    <string name="account_exists_title">This account already exists</string>
-    <string name="account_exists_message">An account named %1$s is already on this device. Saving would replace its address, its password and its saved Collections with what is on this screen. Change the label to add a second account for this server, or remove the one that is there first.</string>
-    <string name="account_exists_change_label">Change the label</string>
 
 </resources>

@@ -1,109 +1,148 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/settings_root"
+<!--
+  The accounts screen.
+
+  The outer frame takes the system bars' insets, as every other screen in the app does; the
+  CoordinatorLayout inside it is what lets the snackbar and the floating button share the bottom
+  edge without one covering the other.
+
+  Adding an account is the reason to be here, so it is the one floating action. Logs, export and
+  import are rare beside it, and two of them move account data on and off the phone, so they sit in
+  the toolbar's overflow rather than inviting a tap at the bottom of the list.
+-->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:fitsSystemWindows="true"
-    android:orientation="vertical">
+    android:fitsSystemWindows="true">
 
-    <ScrollView
-        android:id="@+id/settings_scroll"
+    <androidx.coordinatorlayout.widget.CoordinatorLayout
+        android:id="@+id/settings_root"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:fillViewport="true">
+        android:layout_height="match_parent">
 
-        <LinearLayout
+        <com.google.android.material.appbar.AppBarLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:padding="16dp">
+            app:elevation="0dp">
 
-            <TextView
-                android:id="@+id/settings_empty"
+            <com.google.android.material.appbar.MaterialToolbar
+                android:id="@+id/settings_toolbar"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/settings_empty"
-                android:textAppearance="?attr/textAppearanceBodyMedium"
-                android:visibility="gone" />
+                android:layout_height="?attr/actionBarSize"
+                app:menu="@menu/menu_settings"
+                app:title="@string/app_name" />
 
+        </com.google.android.material.appbar.AppBarLayout>
+
+        <androidx.core.widget.NestedScrollView
+            android:id="@+id/settings_scroll"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            app:layout_behavior="@string/appbar_scrolling_view_behavior">
+
+            <!-- The bottom padding is the floating button's height and margins, so the last card and
+                 the version line can scroll clear of it. -->
             <LinearLayout
-                android:id="@+id/accounts_container"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical" />
+                android:orientation="vertical"
+                android:paddingStart="16dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="16dp"
+                android:paddingBottom="96dp">
 
-        </LinearLayout>
-    </ScrollView>
+                <!-- Shown while any provider permission is missing. Without them every sync fails
+                     before it reaches the server, so this stays until the grant arrives rather than
+                     being asked once and forgotten. -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/permission_banner"
+                    style="@style/Widget.Material3.CardView.Filled"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    android:visibility="gone"
+                    app:cardBackgroundColor="?attr/colorErrorContainer">
 
-    <!-- Where the cards end and the screen's own controls begin. Without it the two rows read as
-         part of the last account's card, which is the one thing down here that is not an account. -->
-    <com.google.android.material.divider.MaterialDivider
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:paddingStart="16dp"
-        android:paddingTop="16dp"
-        android:paddingEnd="16dp">
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/permission_banner"
+                            android:textAppearance="?attr/textAppearanceBodyMedium"
+                            android:textColor="?attr/colorOnErrorContainer" />
 
-        <!-- The one filled button on the screen, because adding an account is the reason to be
-             here. Material 3 spends its strongest emphasis once per surface; when everything is
-             filled, nothing is. Full width so it reads as the primary action rather than the first
-             of four equals. -->
-        <Button
+                        <Button
+                            android:id="@+id/permission_button"
+                            style="?attr/materialButtonOutlinedStyle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="end"
+                            android:layout_marginTop="8dp"
+                            android:text="@string/permission_allow" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- The empty state: one sentence and the action it points at. -->
+                <LinearLayout
+                    android:id="@+id/settings_empty"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="48dp"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_horizontal"
+                        android:text="@string/settings_empty"
+                        android:textAppearance="?attr/textAppearanceBodyLarge" />
+
+                    <Button
+                        android:id="@+id/settings_empty_add"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="@string/add_account" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/accounts_container"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
+                <!-- Which build this is. Several land on a phone in a day, and the version is the
+                     only way to tell one from another from the phone itself. -->
+                <TextView
+                    android:id="@+id/settings_version"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:gravity="center_horizontal"
+                    android:textAppearance="?attr/textAppearanceBodySmall"
+                    android:textColor="?attr/colorOnSurfaceVariant" />
+
+            </LinearLayout>
+        </androidx.core.widget.NestedScrollView>
+
+        <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
             android:id="@+id/add_account"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="@string/add_account" />
-
-        <!-- Its sisters, at text-button weight: all three are rare beside the button above, and two
-             of them move account data on and off the device, so they are the last thing that should
-             invite a tap. Natural widths rather than an even split — "Export accounts" and "Import
-             accounts" are long, and splitting the row into thirds would cut them. -->
-        <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal">
+            android:layout_gravity="bottom|end"
+            android:layout_margin="16dp"
+            android:text="@string/add_account"
+            app:icon="@drawable/ic_add" />
 
-            <Button
-                android:id="@+id/view_log"
-                style="?attr/borderlessButtonStyle"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/log" />
-
-            <Button
-                android:id="@+id/export_accounts"
-                style="?attr/borderlessButtonStyle"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/export_accounts" />
-
-            <Button
-                android:id="@+id/import_accounts"
-                style="?attr/borderlessButtonStyle"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/import_accounts" />
-        </LinearLayout>
-
-    </LinearLayout>
-
-    <!-- Which build this is. Several land on a device in a day, and the version is the only way
-         to tell one from another from the device itself. -->
-    <TextView
-        android:id="@+id/settings_version"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_horizontal"
-        android:paddingBottom="8dp"
-        android:textAppearance="?attr/textAppearanceBodySmall"
-        android:textColor="?attr/colorOnSurfaceVariant" />
-
-</LinearLayout>
+    </androidx.coordinatorlayout.widget.CoordinatorLayout>
+</FrameLayout>

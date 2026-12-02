@@ -7,25 +7,31 @@
   longest thing in the row and the least often read — did most of the damage. The row now carries
   the name and one summary line; the URL is on the Collection's own screen, a tap away, where there
   is room for it to wrap.
+
+  The swatch is drawn in code (applyCollectionColor) as a circle with an outline, so a Collection
+  whose colour matches the card's surface still shows one.
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
+    android:background="?attr/selectableItemBackground"
     android:gravity="center_vertical"
-    android:minHeight="48dp"
+    android:minHeight="56dp"
     android:orientation="horizontal"
-    android:paddingTop="2dp"
-    android:paddingBottom="2dp">
+    android:paddingTop="4dp"
+    android:paddingBottom="4dp">
 
     <View
         android:id="@+id/collection_color"
-        android:layout_width="10dp"
-        android:layout_height="10dp" />
+        android:layout_width="12dp"
+        android:layout_height="12dp"
+        android:importantForAccessibility="no" />
 
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginStart="8dp"
+        android:layout_marginStart="12dp"
         android:layout_weight="1"
         android:orientation="vertical">
 
@@ -35,9 +41,9 @@
             android:layout_height="wrap_content"
             android:ellipsize="end"
             android:maxLines="1"
-            android:textAppearance="?attr/textAppearanceBodyMedium" />
+            android:textAppearance="?attr/textAppearanceBodyLarge" />
 
-        <!-- Type, last outcome and — when edits are not sent — "read-only", on one line. Ellipsized
+        <!-- Type, last outcome and, when edits are not sent, "Read-only", on one line. Ellipsized
              rather than wrapped: an error summary can be a sentence, and a row that grows to fit one
              is a row that pushes the next Collection off the screen. The sentence is on the
              Collection's screen and in the log, both of which are built to be read. -->
@@ -47,26 +53,31 @@
             android:layout_height="wrap_content"
             android:ellipsize="end"
             android:maxLines="1"
-            android:textAppearance="?attr/textAppearanceBodySmall" />
+            android:textAppearance="?attr/textAppearanceBodySmall"
+            android:textColor="?attr/colorOnSurfaceVariant" />
 
     </LinearLayout>
 
+    <!-- Its description names the Collection, set in code, so TalkBack does not read a list of
+         identical "Sync this Collection" boxes. -->
     <CheckBox
         android:id="@+id/collection_selected"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginStart="8dp"
-        android:contentDescription="@string/collection_select" />
+        android:minWidth="48dp"
+        android:minHeight="48dp" />
 
-    <!-- The row is a summary; the settings it summarises are a tap away. -->
+    <!-- The row is a summary; the settings it summarises are a tap away. Decoration only: the row's
+         own click action is labelled in code. -->
     <ImageView
         android:id="@+id/collection_open"
         android:layout_width="24dp"
         android:layout_height="24dp"
-        android:layout_marginStart="2dp"
-        android:contentDescription="@string/collection_settings_open"
+        android:layout_marginEnd="4dp"
+        android:importantForAccessibility="no"
         android:rotation="270"
         android:src="@drawable/ic_setup_chevron"
-        android:tint="?attr/colorOnSurfaceVariant" />
+        app:tint="?attr/colorOnSurfaceVariant" />
 
 </LinearLayout>

@@ -4,8 +4,14 @@
       Light mode. The status and navigation bar icons are drawn dark, because the system default is
       light icons and the app's own background is light in this mode — which made them invisible
       rather than merely ugly. The night variant turns them back off.
+
+      The primary pair is the fallback for phones below Android 12. On 12 and later DynamicColors
+      overlays the wallpaper's palette on top of this theme, so these two only show where there is
+      no palette to take.
     -->
     <style name="Theme.DavProvider" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/brand_primary</item>
+        <item name="colorOnPrimary">@color/brand_on_primary</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
     </style>

@@ -1,21 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The log's own colours. Everything else on the screen — the background, the toolbar, the fields,
-  the buttons, the panel's fill and its outline, the two ranks of text — is the app's theme, so the
-  screen follows light and dark mode the way the rest of the app does.
+  The log's own colours. Everything else on the screen (the background, the toolbar, the chips, the
+  two ranks of text) is the app's theme, so the screen follows light and dark mode the way the rest
+  of the app does.
 
-  These three are the exception, and are semantic rather than decorative: red, yellow and green say
-  ERROR, WARN and INFO, and a hundred lines are read by scanning for the red one. They are the same
-  three colours in either mode because they are read as meaning, not as style.
+  These three are the exception, and are semantic rather than decorative: red, amber and green go
+  with the words Failed, Needs attention and Synced. The word is always there, so the colour is never
+  the only signal. Each mode has its own shades, picked for contrast on that mode's surface: these
+  darker ones for light mode, and the brighter ones in values-night for dark mode.
 
-  A line this build cannot read is not given one of these colours. It is dimmed with the theme's own
-  on-surface-variant instead, because it is a raw line the log kept as evidence rather than a
-  failure the log reports, and painting it yellow would claim the log called it a warning.
+  A run that stopped and a line this build cannot read take none of these. They are drawn in the
+  theme's own on-surface-variant, because neither is a failure nor a success.
 -->
 <resources>
 
-    <color name="level_error">#F85149</color>
-    <color name="level_warn">#E3B341</color>
-    <color name="level_info">#3FB950</color>
+    <color name="level_error">#CF222E</color>
+    <color name="level_warn">#9A6700</color>
+    <color name="level_info">#1A7F37</color>
 
 </resources>

@@ -66,12 +66,37 @@ class SyncPreferences(context: Context) {
         manager.getUserData(account, ENUMERATED_KEY)?.toLongOrNull()
 
     /**
-     * Records that a walk of this Account ran to the end. Only one that did: a walk that failed has
-     * to be retried by the next run rather than suppressed for a day, so the caller writes this
-     * after the walk, never before it.
+     * Records that a walk of this Account ran to the end. Only one that did: a walk that failed is
+     * retried on the backoff [EnumerationDue] keeps rather than suppressed for a day, so the caller
+     * writes this after the walk, never before it.
+     *
+     * Also clears the failure count, so a success from any path — the daily walk or the settings
+     * screen's Check collections — puts the next failure back at the first step of the backoff.
      */
     fun setLastEnumeratedAt(account: Account, at: Long) {
         manager.setUserData(account, ENUMERATED_KEY, at.toString())
+        manager.setUserData(account, ENUMERATION_FAILURES_KEY, null)
+    }
+
+    /**
+     * When a walk of this Account was last started, whatever came of it, or null when none this build
+     * knows of ever was. Stamped before the walk, so a walk the process did not survive still counts.
+     */
+    fun lastEnumerationAttemptAt(account: Account): Long? =
+        manager.getUserData(account, ENUMERATION_ATTEMPT_KEY)?.toLongOrNull()
+
+    fun setLastEnumerationAttemptAt(account: Account, at: Long) {
+        manager.setUserData(account, ENUMERATION_ATTEMPT_KEY, at.toString())
+    }
+
+    /** How many walks in a row have failed since the last one that ran to the end. */
+    fun enumerationFailures(account: Account): Int =
+        manager.getUserData(account, ENUMERATION_FAILURES_KEY)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+
+    /** Counts one more failed walk, which moves the next attempt one step further out. */
+    fun recordEnumerationFailure(account: Account) {
+        val next = (enumerationFailures(account) + 1).coerceAtMost(MAX_COUNTED_FAILURES)
+        manager.setUserData(account, ENUMERATION_FAILURES_KEY, next.toString())
     }
 
     companion object {
@@ -100,6 +125,11 @@ class SyncPreferences(context: Context) {
         private const val UNMETERED_KEY = "dav_sync_unmetered_only_v1"
         private const val INTERVAL_KEY = "dav_sync_interval_seconds_v1"
         private const val ENUMERATED_KEY = "dav_sync_last_enumerated_at_v1"
+        private const val ENUMERATION_ATTEMPT_KEY = "dav_sync_last_enumeration_attempt_at_v1"
+        private const val ENUMERATION_FAILURES_KEY = "dav_sync_enumeration_failures_v1"
+
+        /** Past the backoff's cap the count changes nothing, so it stops growing there. */
+        private const val MAX_COUNTED_FAILURES = 100
         private const val TRUE = "true"
     }
 }

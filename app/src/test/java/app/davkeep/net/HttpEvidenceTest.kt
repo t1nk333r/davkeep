@@ -105,4 +105,52 @@ class HttpEvidenceTest {
         assertNull("a body this size is not something to parse", evidence.body)
         assertEquals("the response itself is still reported", 207, evidence.httpStatus)
     }
+
+    /**
+     * The address the phone's log showed four times every fifteen minutes, query and all: a proxy's
+     * sign-in page on another host, with a signed token in `meta`. The path is what names the page,
+     * and it stays; the query is the token, and it goes.
+     */
+    @Test
+    fun `a loggable address keeps the path of an Access login and drops its query`() {
+        assertEquals(
+            "https://team.cloudflareaccess.com/cdn-cgi/access/login/dav.example",
+            loggableUrl(
+                "https://team.cloudflareaccess.com/cdn-cgi/access/login/dav.example" +
+                    "?kid=0123abcd&redirect_url=%2Fdav%2F&meta=eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln",
+            ),
+        )
+    }
+
+    @Test
+    fun `a loggable address drops userinfo and the fragment`() {
+        assertEquals(
+            "https://dav.example/dav/user/",
+            loggableUrl("https://user:hunter2@dav.example/dav/user/#section"),
+        )
+    }
+
+    @Test
+    fun `a loggable address keeps a port that is not the default`() {
+        assertEquals("https://dav.example:8443/dav/", loggableUrl("https://dav.example:8443/dav/?x=1"))
+        assertEquals("http://dav.example/dav/", loggableUrl("http://dav.example:80/dav/"))
+    }
+
+    @Test
+    fun `a relative Location is resolved against the request it answered`() {
+        assertEquals(
+            "https://dav.example/cdn-cgi/access/login/dav.example",
+            loggableUrl("/cdn-cgi/access/login/dav.example?meta=eyJ", base = "https://dav.example/dav/user/"),
+        )
+        assertEquals(
+            "https://dav.example/dav/other/",
+            loggableUrl("../other/", base = "https://dav.example/dav/user/"),
+        )
+    }
+
+    @Test
+    fun `an address that does not parse shows none of itself`() {
+        assertEquals("(an address DAVKeep could not read)", loggableUrl("not a url ?token=secret"))
+        assertEquals("(an address DAVKeep could not read)", loggableUrl("relative/path?token=secret"))
+    }
 }
